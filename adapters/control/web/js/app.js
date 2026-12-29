@@ -122,7 +122,7 @@ function updatePanelHeader(panel, el) {
   const fnMeta = FUNCTION_CATALOG.find((c) => c.fn === panel.fn);
   const titleEl = el.querySelector('.panel-title');
   if (titleEl) {
-    const showSec = !['RISK', 'STRAT', 'BT', 'WAL', 'PERF', 'BENCH', 'HELP', 'MOST', 'IMAP', 'EQS', 'MON', 'W', 'ALRT'].includes(panel.fn);
+    const showSec = !['RISK', 'STRAT', 'BT', 'WAL', 'PERF', 'BENCH', 'MCHK', 'HELP', 'MOST', 'IMAP', 'EQS', 'MON', 'CORR', 'W', 'ALRT'].includes(panel.fn);
     titleEl.textContent = showSec
       ? `${panel.sec} · ${panel.fn} ${fnMeta ? `(${fnMeta.title})` : ''}`
       : `${panel.fn} — ${fnMeta ? fnMeta.title : ''}`;

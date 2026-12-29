@@ -27,16 +27,19 @@ export const FUNCTION_CATALOG = [
   { fn: 'EQS',   group: 'MARKET', title: 'Expression Screener',         desc: 'Filter Mainnet perps e.g. CHG>3 VOL>10M FUND<0' },
   { fn: 'DES',   group: 'MARKET', title: 'Security Specs & QT Caps',    desc: 'Hyperliquid asset specs + QuickTrade LeverageCap & sizing' },
   { fn: 'PORT',  group: 'MARKET', title: 'Positions & Wallet Viewer',   desc: 'QuickTrade live positions + public Mainnet address lookup' },
+  { fn: 'CORR',  group: 'MARKET', title: 'Correlation & Vol Matrix',    desc: 'Live Mainnet return correlations & realized vol across perps' },
   { fn: 'W',     group: 'MARKET', title: 'Watchlist',                   desc: 'Pinned securities with live Mainnet prices & quick switch' },
   { fn: 'ALRT',  group: 'MARKET', title: 'Price Alerts',                desc: 'Browser price-cross alerts evaluated on live Mainnet ticks' },
   // QuickTrade native C++20 engine functions
+  { fn: 'TRADE', group: 'ENGINE', title: 'Risk-Gated Order Ticket',     desc: 'Manual Long/Short bracket ticket via C++20 RiskEngine preview' },
   { fn: 'RISK',  group: 'ENGINE', title: 'Survival Risk Cockpit',       desc: 'StateMachine, 70% Kill meters, Open Heat, Throttle, Positions' },
   { fn: 'STRAT', group: 'ENGINE', title: 'Session & Strategy Launcher', desc: 'Start/Stop Sim or Hyperliquid sessions & test Mainnet /info' },
-  { fn: 'BT',    group: 'ENGINE', title: 'Parallel Backtest Lab',       desc: 'K-fold walk-forward comparison across all C++20 strategies' },
+  { fn: 'BT',    group: 'ENGINE', title: 'Parallel Backtest Lab',       desc: 'Real Mainnet candle & synthetic K-fold walk-forward lab' },
   { fn: 'WAL',   group: 'ENGINE', title: 'SQLite WAL Recovery Audit',   desc: 'Crash-recovery HWM, daily baseline, trailing stops & event log' },
   { fn: 'PERF',  group: 'ENGINE', title: 'Live Equity & Drawdown',      desc: 'High-DPI equity curve, HWM line & underwater drawdown' },
   { fn: 'BENCH', group: 'ENGINE', title: 'C++20 Throughput Benchmark',  desc: '50k-tick/strategy pipeline speed test (M ticks/s, ns/tick)' },
   { fn: 'CALC',  group: 'ENGINE', title: 'Fixed-Point Sizing Calc',     desc: 'Exact headroom sizing, fee drag, 1.2R BE & trailing stop calc' },
+  { fn: 'MCHK',  group: 'ENGINE', title: 'Mainnet Readiness Check',     desc: 'Live pre-flight diagnostic gate before Mainnet cutover' },
   { fn: 'HELP',  group: 'SYSTEM', title: 'Command & Shortcut Guide',    desc: 'Clickable Bloomberg + QuickTrade command directory' },
 ];
 
@@ -251,7 +254,8 @@ class TerminalState {
 
   // Functions whose body depends on panel.sec and should remount when security changes.
   _needsRemountOnSecurity(fn) {
-    return fn === 'GP' || fn === 'BOOK' || fn === 'FUND' || fn === 'DES' || fn === 'CALC' || fn === 'PORT';
+    return fn === 'GP' || fn === 'BOOK' || fn === 'FUND' || fn === 'DES' ||
+           fn === 'CALC' || fn === 'PORT' || fn === 'TRADE';
   }
 
   setPanelSecurity(panelId, coin, recordHistory = true) {

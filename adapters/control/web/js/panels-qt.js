@@ -75,6 +75,7 @@ function mountRiskPanel(container, panel, ctx) {
         </td>
         <td class="num ${p.open_heat_usd > 0 ? 'amber' : 'up'}">${fmtUsd(p.open_heat_usd)}</td>
         <td class="num ${clsSign(p.upnl_usd)} bold">${fmtUsd(p.upnl_usd, true)}</td>
+        <td class="num"><button class="panel-btn" data-close-pos="${esc(p.asset)}" title="Close single position via OrderManager">CLOSE</button></td>
       </tr>
     `).join('');
 
@@ -175,10 +176,10 @@ function mountRiskPanel(container, panel, ctx) {
       </div>
       <table class="dt">
         <thead>
-          <tr><th>ASSET</th><th>SIDE</th><th class="num">QTY</th><th class="num">ENTRY</th><th class="num">MARK</th><th class="num">STOP / BE</th><th class="num">HEAT</th><th class="num">uPNL</th></tr>
+          <tr><th>ASSET</th><th>SIDE</th><th class="num">QTY</th><th class="num">ENTRY</th><th class="num">MARK</th><th class="num">STOP / BE</th><th class="num">HEAT</th><th class="num">uPNL</th><th class="num">ACT</th></tr>
         </thead>
         <tbody>
-          ${posRows || `<tr><td colspan="8" class="muted">No open positions</td></tr>`}
+          ${posRows || `<tr><td colspan="9" class="muted">No open positions</td></tr>`}
         </tbody>
       </table>
 
@@ -188,6 +189,12 @@ function mountRiskPanel(container, panel, ctx) {
   }
 
   const onClick = async (e) => {
+    const closeCoin = e.target.closest('[data-close-pos]')?.dataset.closePos;
+    if (closeCoin) {
+      e.stopPropagation();
+      await qtApi.closePosition(closeCoin);
+      return;
+    }
     const act = e.target.closest('[data-act]')?.dataset.act;
     if (act === 'kill') ctx.openKillModal();
     else if (act === 'stop') await qtApi.stopSession();
@@ -417,6 +424,9 @@ function mountStratPanel(container) {
 // ---------------------------------------------------------------------------
 function mountBacktestPanel(container, panel) {
   let req = {
+    source: panel.params?.source || 'mainnet',
+    interval: panel.params?.interval || '15m',
+    hours: panel.params?.hours || 168,
     strategy: panel.params?.strategy || 'all',
     assets: panel.params?.assets || 'BTC,ETH,SOL',
     ticks: panel.params?.ticks || 2000,
@@ -457,8 +467,15 @@ function mountBacktestPanel(container, panel) {
       `;
     }).join('');
 
+    const isLiveSrc = req.source !== 'synthetic';
     container.innerHTML = `
       <div class="ctrl-bar" style="border:1px solid var(--border);margin-bottom:6px">
+        <label class="muted">DATA</label>
+        <select id="bt-source" class="qt-select">
+          <option value="mainnet" ${req.source === 'mainnet' ? 'selected' : ''}>REAL HL MAINNET</option>
+          <option value="synthetic" ${req.source === 'synthetic' ? 'selected' : ''}>OFFLINE SYNTHETIC</option>
+          <option value="testnet" ${req.source === 'testnet' ? 'selected' : ''}>HL TESTNET</option>
+        </select>
         <label class="muted">STRAT</label>
         <select id="bt-strat" class="qt-select">
           ${['all', 'adaptive', 'momentum', 'donchian_breakout', 'range_mr', 'ma_cross'].map((s) =>
@@ -466,22 +483,33 @@ function mountBacktestPanel(container, panel) {
           ).join('')}
         </select>
         <label class="muted">ASSETS</label>
-        <input id="bt-assets" class="qt-input" style="width:110px" value="${esc(req.assets)}" />
-        <label class="muted">TICKS</label>
-        <input id="bt-ticks" class="qt-input" type="number" style="width:68px" value="${esc(req.ticks)}" />
-        <label class="muted">WF FOLDS</label>
-        <input id="bt-wf" class="qt-input" type="number" min="1" max="8" style="width:46px" value="${esc(req.walk_forward)}" />
-        <label class="muted">FUND ppm</label>
-        <input id="bt-fund" class="qt-input" type="number" style="width:52px" value="${esc(req.funding_ppm)}" />
-        <label class="muted">SEED</label>
-        <input id="bt-seed" class="qt-input" type="number" style="width:48px" value="${esc(req.seed)}" />
+        <input id="bt-assets" class="qt-input" style="width:105px" value="${esc(req.assets)}" />
+        ${isLiveSrc ? `
+          <label class="muted">TF</label>
+          <select id="bt-iv" class="qt-select">
+            ${['5m', '15m', '30m', '1h', '4h'].map((iv) =>
+              `<option value="${iv}" ${req.interval === iv ? 'selected' : ''}>${iv}</option>`
+            ).join('')}
+          </select>
+          <label class="muted">HRS</label>
+          <input id="bt-hours" class="qt-input" type="number" min="6" max="504" style="width:56px" value="${esc(req.hours)}" />
+        ` : `
+          <label class="muted">TICKS</label>
+          <input id="bt-ticks" class="qt-input" type="number" style="width:68px" value="${esc(req.ticks)}" />
+          <label class="muted">SEED</label>
+          <input id="bt-seed" class="qt-input" type="number" style="width:48px" value="${esc(req.seed)}" />
+        `}
+        <label class="muted">WF</label>
+        <input id="bt-wf" class="qt-input" type="number" min="1" max="8" style="width:42px" value="${esc(req.walk_forward)}" />
+        <label class="muted">FUND</label>
+        <input id="bt-fund" class="qt-input" type="number" style="width:48px" value="${esc(req.funding_ppm)}" />
         <button id="bt-run" class="kbtn kbtn-amber" ${running ? 'disabled' : ''}>${running ? 'RUNNING...' : 'RUN PARALLEL BT'}</button>
       </div>
       ${errMsg ? `<div class="dn" style="margin-bottom:6px">${esc(errMsg)}</div>` : ''}
       ${result ? `
         <div class="sec-hdr">
-          <span>RESULTS · ${esc((result.assets || []).join(','))} · ${num(result.ticks).toLocaleString()} TICKS · ${num(result.walk_forward)}x WALK-FORWARD</span>
-          <span class="up">COMPUTED IN ${num(result.elapsed_ms).toFixed(1)} ms (4-THREAD C++20)</span>
+          <span>${esc(String(result.source || 'synthetic').toUpperCase())} ${result.hours ? `(${esc(result.interval)} · ${num(result.hours)}h) ` : ''}· ${esc((result.assets || []).join(','))} · ${num(result.ticks).toLocaleString()} TICKS · ${num(result.walk_forward)}x WF</span>
+          <span class="up">${num(result.elapsed_ms).toFixed(1)} ms (4-THREAD C++20)</span>
         </div>
         <table class="dt">
           <thead>
@@ -493,20 +521,32 @@ function mountBacktestPanel(container, panel) {
           </thead>
           <tbody>${rows}</tbody>
         </table>
-      ` : `<div class="muted" style="padding:12px">Click <strong>RUN PARALLEL BT</strong> or type <code>BT WF 4 &lt;GO&gt;</code> to execute deterministic multi-asset walk-forward simulation on the C++20 engine.</div>`}
+      ` : `<div class="muted" style="padding:12px">Click <strong>RUN PARALLEL BT</strong> (or type <code>BT MAINNET 15M 168 &lt;GO&gt;</code>) to run K-fold walk-forward validation on real Hyperliquid Mainnet candles or offline synthetic regimes.</div>`}
     `;
 
+    container.querySelector('#bt-source')?.addEventListener('change', (e) => {
+      syncFields();
+      req.source = e.target.value;
+      render();
+    });
     container.querySelector('#bt-run')?.addEventListener('click', runNow);
   }
 
-  async function runNow() {
+  function syncFields() {
     const g = (id) => container.querySelector(id);
+    if (g('#bt-source')) req.source = g('#bt-source').value;
     if (g('#bt-strat')) req.strategy = g('#bt-strat').value;
     if (g('#bt-assets')) req.assets = g('#bt-assets').value.trim() || 'BTC';
+    if (g('#bt-iv')) req.interval = g('#bt-iv').value;
+    if (g('#bt-hours')) req.hours = Math.max(6, Math.min(504, parseInt(g('#bt-hours').value, 10) || 168));
     if (g('#bt-ticks')) req.ticks = Math.max(400, Math.min(20000, parseInt(g('#bt-ticks').value, 10) || 2000));
     if (g('#bt-wf')) req.walk_forward = Math.max(1, Math.min(8, parseInt(g('#bt-wf').value, 10) || 4));
     if (g('#bt-fund')) req.funding_ppm = parseInt(g('#bt-fund').value, 10) || 0;
     if (g('#bt-seed')) req.seed = parseInt(g('#bt-seed').value, 10) || 7;
+  }
+
+  async function runNow() {
+    syncFields();
     running = true;
     errMsg = '';
     render();
@@ -1059,7 +1099,377 @@ function mountHelpPanel(container, panel, ctx) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// 9. TRADE <GO> — Risk-Gated Manual Bracket Order Ticket (Never Bypasses RiskEngine)
+// ---------------------------------------------------------------------------
+function mountTradePanel(container, panel) {
+  const refPx = getRefPrice(panel.sec);
+  const initSide = panel.params?.side === 'short' ? 'short' : 'long';
+  const prec = refPx >= 100 ? 2 : refPx >= 1 ? 4 : 6;
+  let side = initSide;
+  let disposed = false;
+  let previewTimer = null;
+  let lastPreview = null;
+  let submitting = false;
+
+  const stopInit = Number((refPx * (side === 'long' ? 0.985 : 1.015)).toFixed(prec));
+  const tpInit = Number((refPx * (side === 'long' ? 1.045 : 0.955)).toFixed(prec));
+
+  container.innerHTML = `
+    <div class="sec-hdr">
+      <span>RISK-GATED EXECUTION TICKET — ${esc(panel.sec)} (100% THROUGH C++20 RISKENGINE)</span>
+      <span id="tr-session-pill" class="pill pill-muted">IDLE</span>
+    </div>
+    <div class="btn-row" style="margin-bottom:6px">
+      <button id="tr-long" class="kbtn ${side === 'long' ? 'kbtn-green' : ''}">BUY / LONG</button>
+      <button id="tr-short" class="kbtn ${side === 'short' ? 'kbtn-red' : ''}">SELL / SHORT</button>
+      <span class="bar-spacer"></span>
+      <button id="tr-fill-px" class="tbtn">SYNC LIVE PX</button>
+      <button id="tr-goto-strat" class="tbtn">SESSION SETUP</button>
+    </div>
+
+    <div class="ctrl-bar" style="border:1px solid var(--border);margin-bottom:6px">
+      <label class="muted">ENTRY</label>
+      <input id="tr-entry" class="qt-input" type="number" step="any" style="width:94px" value="${esc(refPx)}" />
+      <label class="muted">STOP (REQ)</label>
+      <input id="tr-stop" class="qt-input" type="number" step="any" style="width:94px" value="${esc(stopInit)}" />
+      <button class="tbtn" data-sl="0.5">0.5%</button>
+      <button class="tbtn" data-sl="1.0">1%</button>
+      <button class="tbtn" data-sl="1.5">1.5%</button>
+      <button class="tbtn" data-sl="2.0">2%</button>
+    </div>
+
+    <div class="ctrl-bar" style="border:1px solid var(--border);margin-bottom:6px">
+      <label class="muted">TP (OPT)</label>
+      <input id="tr-tp" class="qt-input" type="number" step="any" style="width:94px" value="${esc(tpInit)}" />
+      <button class="tbtn" data-tp="2">2R</button>
+      <button class="tbtn" data-tp="3">3R</button>
+      <button class="tbtn" data-tp="0">NONE</button>
+      <span class="bar-sep-inline"></span>
+      <label class="muted">QTY (0=AUTO)</label>
+      <input id="tr-qty" class="qt-input" type="number" step="any" min="0" style="width:76px" value="0" />
+    </div>
+
+    <div id="tr-preview" class="kpi-card" style="margin-bottom:6px">Evaluating C++20 RiskEngine preview...</div>
+
+    <div class="btn-row" style="margin-bottom:6px">
+      <button id="tr-submit" class="kbtn kbtn-amber">SUBMIT VIA C++20 RISKENGINE</button>
+      <span id="tr-result" class="mono"></span>
+    </div>
+
+    <div id="tr-pos-box"></div>
+  `;
+
+  const pillEl = container.querySelector('#tr-session-pill');
+  const btnLong = container.querySelector('#tr-long');
+  const btnShort = container.querySelector('#tr-short');
+  const entryIn = container.querySelector('#tr-entry');
+  const stopIn = container.querySelector('#tr-stop');
+  const tpIn = container.querySelector('#tr-tp');
+  const qtyIn = container.querySelector('#tr-qty');
+  const prevEl = container.querySelector('#tr-preview');
+  const submitBtn = container.querySelector('#tr-submit');
+  const resEl = container.querySelector('#tr-result');
+  const posBox = container.querySelector('#tr-pos-box');
+
+  function readPayload() {
+    const entry_usd = Number(entryIn.value);
+    const stop_usd = Number(stopIn.value);
+    const tp_val = Number(tpIn.value);
+    const qty = Math.max(0, Number(qtyIn.value) || 0);
+    return {
+      asset: panel.sec,
+      side,
+      entry_usd,
+      stop_usd,
+      tp_usd: tp_val > 0 ? tp_val : null,
+      qty,
+    };
+  }
+
+  function renderSessionStatus() {
+    if (disposed) return;
+    const s = qtApi.status;
+    const running = Boolean(s?.running);
+    const st = s?.app_state || 'IDLE';
+    pillEl.textContent = running ? `${String(s.mode || '').toUpperCase()} · ${st}` : 'NO ACTIVE SESSION';
+    pillEl.className = `pill ${running && st === 'LIVE' ? 'pill-ok' : running ? 'pill-warn' : 'pill-muted'}`;
+
+    const rejected = !lastPreview || !lastPreview.ok || lastPreview.outcome === 'reject';
+    submitBtn.disabled = submitting || !running || st !== 'LIVE' || rejected;
+
+    const open = s?.open_positions || [];
+    posBox.innerHTML = open.length ? `
+      <div class="sec-hdr"><span>OPEN SESSION POSITIONS (${open.length})</span><span class="muted">REDUCE-ONLY CLOSE</span></div>
+      <table class="dt">
+        <thead><tr><th>ASSET</th><th>SIDE</th><th class="num">QTY</th><th class="num">ENTRY</th><th class="num">STOP</th><th class="num">uPNL</th><th class="num">ACT</th></tr></thead>
+        <tbody>
+          ${open.map((p) => `
+            <tr>
+              <td class="amber bold">${esc(p.asset)}</td>
+              <td class="${p.side === 'long' ? 'up' : 'dn'} bold">${esc(String(p.side).toUpperCase())}</td>
+              <td class="num">${esc(p.qty)}</td>
+              <td class="num">${fmtPrice(p.entry_usd)}</td>
+              <td class="num">${p.stop_usd > 0 ? fmtPrice(p.stop_usd) : '—'}${p.breakeven_armed ? ' <span class="up">BE</span>' : ''}</td>
+              <td class="num ${clsSign(p.upnl_usd)} bold">${fmtUsd(p.upnl_usd, true)}</td>
+              <td class="num"><button class="panel-btn" data-tr-close="${esc(p.asset)}">CLOSE</button></td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    ` : '';
+  }
+
+  async function runPreview() {
+    if (disposed) return;
+    const payload = readPayload();
+    const res = await qtApi.previewRisk(payload);
+    if (disposed) return;
+    lastPreview = res;
+    if (!res.ok) {
+      prevEl.innerHTML = `<span class="dn bold">INVALID INPUT:</span> ${esc(res.error || 'check fields')}`;
+      renderSessionStatus();
+      return;
+    }
+    const verdictCls = res.outcome === 'reject' ? 'pill-err' : res.outcome === 'resize' ? 'pill-warn' : 'pill-ok';
+    prevEl.innerHTML = `
+      <div class="btn-row" style="margin-bottom:5px">
+        <span class="pill ${verdictCls}">RISKENGINE: ${esc(String(res.outcome).toUpperCase())}</span>
+        <span class="mono bold">${esc(res.reason)}${res.detail ? ` — ${esc(res.detail)}` : ''}</span>
+        <span class="bar-spacer"></span>
+        <span class="muted">THROTTLE ${(num(res.drawdown_throttle_bps) / 100).toFixed(0)}%</span>
+      </div>
+      <div class="kpi-grid" style="margin-bottom:0">
+        <div class="kpi-card"><div class="kpi-lbl">APPROVED QTY</div><div class="kpi-val amber">${esc(res.approved_qty)} ${esc(res.asset)}</div><div class="kpi-sub">NOTIONAL ${fmtUsd(res.notional_usd)}</div></div>
+        <div class="kpi-card"><div class="kpi-lbl">LEVERAGE / CAP</div><div class="kpi-val">${num(res.effective_leverage).toFixed(2)}x / ${num(res.max_leverage)}x</div><div class="kpi-sub">RISK ${fmtUsd(res.risk_usd)}</div></div>
+        <div class="kpi-card"><div class="kpi-lbl">OPEN HEAT AFTER</div><div class="kpi-val cyan">${fmtUsd(res.open_heat_after_usd)}</div><div class="kpi-sub">CAP ${fmtUsd(res.open_heat_cap_usd)} (WAS ${fmtUsd(res.open_heat_before_usd)})</div></div>
+        <div class="kpi-card"><div class="kpi-lbl">1.2R BE TRIGGER</div><div class="kpi-val up">${fmtPrice(res.breakeven_trigger_usd)}</div><div class="kpi-sub">BE STOP ${fmtPrice(res.breakeven_stop_usd)}</div></div>
+      </div>
+    `;
+    renderSessionStatus();
+  }
+
+  function schedulePreview() {
+    if (previewTimer) clearTimeout(previewTimer);
+    previewTimer = setTimeout(runPreview, 160);
+  }
+
+  function setSide(next) {
+    side = next;
+    btnLong.className = `kbtn ${side === 'long' ? 'kbtn-green' : ''}`;
+    btnShort.className = `kbtn ${side === 'short' ? 'kbtn-red' : ''}`;
+    const e = Number(entryIn.value) || getRefPrice(panel.sec);
+    const p = e >= 100 ? 2 : e >= 1 ? 4 : 6;
+    stopIn.value = Number((e * (side === 'long' ? 0.985 : 1.015)).toFixed(p));
+    tpIn.value = Number((e * (side === 'long' ? 1.045 : 0.955)).toFixed(p));
+    schedulePreview();
+  }
+
+  btnLong.addEventListener('click', () => setSide('long'));
+  btnShort.addEventListener('click', () => setSide('short'));
+  [entryIn, stopIn, tpIn, qtyIn].forEach((el) => el.addEventListener('input', schedulePreview));
+
+  container.querySelector('#tr-fill-px')?.addEventListener('click', () => {
+    const px = getRefPrice(panel.sec);
+    const p = px >= 100 ? 2 : px >= 1 ? 4 : 6;
+    entryIn.value = Number(px.toFixed(p));
+    stopIn.value = Number((px * (side === 'long' ? 0.985 : 1.015)).toFixed(p));
+    tpIn.value = Number((px * (side === 'long' ? 1.045 : 0.955)).toFixed(p));
+    schedulePreview();
+  });
+
+  container.querySelector('#tr-goto-strat')?.addEventListener('click', () => {
+    state.setPanelFunction(panel.id, 'STRAT');
+  });
+
+  submitBtn.addEventListener('click', async () => {
+    submitting = true;
+    resEl.textContent = 'Submitting through RiskEngine...';
+    resEl.className = 'mono amber';
+    renderSessionStatus();
+    const res = await qtApi.submitManualOrder(readPayload());
+    if (disposed) return;
+    submitting = false;
+    if (res.ok) {
+      resEl.textContent = `OK: ${res.exec_status || res.outcome} ${res.qty || ''} @ ${fmtPrice(res.avg_fill_usd)} (${res.detail || 'filled'})`;
+      resEl.className = 'mono up bold';
+    } else {
+      resEl.textContent = `REJECTED: ${res.reason || res.error || 'denied'}${res.detail ? ` (${res.detail})` : ''}`;
+      resEl.className = 'mono dn bold';
+    }
+    schedulePreview();
+    renderSessionStatus();
+  });
+
+  const onClick = async (e) => {
+    const slPct = e.target.closest('[data-sl]')?.dataset.sl;
+    if (slPct) {
+      const en = Number(entryIn.value) || getRefPrice(panel.sec);
+      const p = en >= 100 ? 2 : en >= 1 ? 4 : 6;
+      const pct = Number(slPct) / 100;
+      stopIn.value = Number((en * (side === 'long' ? 1 - pct : 1 + pct)).toFixed(p));
+      schedulePreview();
+      return;
+    }
+    const tpR = e.target.closest('[data-tp]')?.dataset.tp;
+    if (tpR !== undefined) {
+      const rMult = Number(tpR);
+      if (rMult === 0) { tpIn.value = ''; }
+      else {
+        const en = Number(entryIn.value) || 0;
+        const sl = Number(stopIn.value) || 0;
+        const gap = Math.abs(en - sl);
+        const p = en >= 100 ? 2 : en >= 1 ? 4 : 6;
+        tpIn.value = Number((side === 'long' ? en + gap * rMult : Math.max(0.0001, en - gap * rMult)).toFixed(p));
+      }
+      schedulePreview();
+      return;
+    }
+    const closeCoin = e.target.closest('[data-tr-close]')?.dataset.trClose;
+    if (closeCoin) {
+      resEl.textContent = `Closing ${closeCoin}...`;
+      const cr = await qtApi.closePosition(closeCoin);
+      if (disposed) return;
+      resEl.textContent = cr.ok ? `CLOSED ${closeCoin} (${cr.detail || 'ok'})` : `CLOSE ERR: ${cr.error || cr.detail || 'failed'}`;
+      resEl.className = `mono ${cr.ok ? 'up' : 'dn'} bold`;
+      schedulePreview();
+    }
+  };
+  container.addEventListener('click', onClick);
+
+  renderSessionStatus();
+  runPreview();
+  const off = qtApi.on('status', () => {
+    renderSessionStatus();
+    schedulePreview();
+  });
+
+  return {
+    dispose() {
+      disposed = true;
+      if (previewTimer) clearTimeout(previewTimer);
+      off();
+      container.removeEventListener('click', onClick);
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 10. MCHK <GO> — Hyperliquid Mainnet Migration Readiness Checklist
+// ---------------------------------------------------------------------------
+function mountMchkPanel(container, panel) {
+  let checks = [];
+  let running = false;
+  let disposed = false;
+
+  async function runDiagnostics() {
+    running = true;
+    render();
+    const [cfg, hl, wal] = await Promise.all([
+      qtApi.fetchConfig(),
+      qtApi.runHlCheck('mainnet'),
+      qtApi.fetchJournal(20),
+    ]);
+    if (disposed) return;
+
+    const lim = cfg?.limits || {};
+    const rules = cfg?.rules || {};
+    const rec = wal?.recovery || {};
+
+    checks = [
+      {
+        name: 'C++20 Loopback Engine & Hyperliquid Adapter',
+        status: cfg?.ok && cfg?.hyperliquid_compiled ? 'PASS' : 'FAIL',
+        detail: cfg?.hyperliquid_compiled ? 'quicktrade_hyperliquid compiled (Keccak-256 + EIP-712 + TLS WS)' : 'Hyperliquid support not compiled',
+      },
+      {
+        name: 'Hyperliquid Mainnet Public /info Connectivity',
+        status: hl?.ok ? 'PASS' : 'FAIL',
+        detail: hl?.ok
+          ? `${hl.endpoint} reachable · ${num(hl.universe_assets)} perps · ${num(hl.live_mids)} live mids`
+          : `Unreachable: ${hl?.error || 'network error'}`,
+      },
+      {
+        name: 'HYPERLIQUID_PRIVATE_KEY Environment Variable',
+        status: cfg?.hyperliquid_key_configured ? 'PASS' : 'WARN',
+        detail: cfg?.hyperliquid_key_configured
+          ? 'Configured in native C++ process env (use trade-only API Agent Wallet)'
+          : 'Not set — required before live/dry-run --live-hl execution (public feeds need no key)',
+      },
+      {
+        name: 'Mainnet Execution Double-Opt-In Guard',
+        status: cfg?.mainnet_allowed ? 'WARN' : 'PASS',
+        detail: cfg?.mainnet_allowed
+          ? 'MAINNET EXECUTION UNLOCKED (--mainnet --i-understand-mainnet active!)'
+          : 'MAINNET EXECUTION LOCKED (safe default; restart with --mainnet --i-understand-mainnet when ready)',
+      },
+      {
+        name: 'Survival Guardrails (Kill 70% / 1.2R BE-Trail / Open Heat)',
+        status: (num(lim.floating_loss_trip_bps) <= 7500 && num(lim.breakeven_trigger_r_bps) > 0 && num(lim.max_portfolio_open_risk_bps) > 0) ? 'PASS' : 'WARN',
+        detail: `DD $${num(rules.max_overall_dd_usd)} · Daily $${num(rules.max_daily_loss_usd)} · Kill ${(num(lim.floating_loss_trip_bps) / 100).toFixed(0)}% · BE/Trail ${(num(lim.breakeven_trigger_r_bps) / 10000).toFixed(1)}R · Heat ${(num(lim.max_portfolio_open_risk_bps) / 100).toFixed(0)}%`,
+      },
+      {
+        name: 'SQLite WAL Crash-Recovery Integrity',
+        status: wal?.ok && num(rec.unresolved_intents) === 0 ? 'PASS' : 'WARN',
+        detail: wal?.exists
+          ? `${wal.path} · unresolved=${num(rec.unresolved_intents)} · kill_trips=${num(rec.kill_switch_trips)} · divergences=${num(rec.reconcile_divergences)}`
+          : `Fresh journal (${wal?.path || 'logs/journal.db'}) — will initialize on first live session`,
+      },
+    ];
+    running = false;
+    render();
+  }
+
+  function render() {
+    if (disposed) return;
+    const passN = checks.filter((c) => c.status === 'PASS').length;
+    const failN = checks.filter((c) => c.status === 'FAIL').length;
+    container.innerHTML = `
+      <div class="ctrl-bar" style="border:1px solid var(--border);margin-bottom:6px">
+        <button id="mchk-rerun" class="kbtn kbtn-amber" ${running ? 'disabled' : ''}>${running ? 'RUNNING DIAGNOSTICS...' : 'RE-RUN MAINNET PREFLIGHT'}</button>
+        <button id="mchk-bt" class="kbtn kbtn-fn">RUN 72H REAL MAINNET BACKTEST</button>
+        <button id="mchk-strat" class="tbtn">OPEN SESSION LAUNCHER</button>
+        <span class="bar-spacer"></span>
+        <span class="pill ${failN > 0 ? 'pill-err' : passN === checks.length && checks.length ? 'pill-ok' : 'pill-warn'}">
+          ${checks.length ? `${passN}/${checks.length} GREEN` : 'CHECKING...'}
+        </span>
+      </div>
+      <table class="dt">
+        <thead><tr><th>GATE</th><th>STATUS</th><th>DIAGNOSTIC DETAIL</th></tr></thead>
+        <tbody>
+          ${checks.map((c) => `
+            <tr>
+              <td class="bold">${esc(c.name)}</td>
+              <td><span class="pill ${c.status === 'PASS' ? 'pill-ok' : c.status === 'WARN' ? 'pill-warn' : 'pill-err'}">${esc(c.status)}</span></td>
+              <td class="muted">${esc(c.detail)}</td>
+            </tr>
+          `).join('') || `<tr><td colspan="3" class="muted">Running live Mainnet preflight gates...</td></tr>`}
+        </tbody>
+      </table>
+      <div class="sec-hdr"><span>RECOMMENDED MAINNET CUTOVER SEQUENCE</span></div>
+      <div class="kpi-card mono" style="line-height:1.55">
+        <div>1. Run <strong>BT MAINNET 15M 168</strong> to verify all strategies survive real recent Hyperliquid Mainnet volatility.</div>
+        <div>2. Create a trade-only Hyperliquid <strong>API Agent Wallet</strong> (no withdraw permission) and set <code>HYPERLIQUID_PRIVATE_KEY</code> + <code>HYPERLIQUID_ACCOUNT_ADDRESS</code>.</div>
+        <div>3. Start terminal in dry-run Mainnet first: <code>quicktrade_agent --serve --mainnet --i-understand-mainnet</code> and run <strong>STRAT &lt;GO&gt;</strong> with <strong>DRY-RUN</strong> checked.</div>
+        <div>4. Verify EIP-712 signing, WS reconnect, and <code>WAL &lt;GO&gt;</code> checkpoints before unchecking DRY-RUN with small capital.</div>
+      </div>
+    `;
+
+    container.querySelector('#mchk-rerun')?.addEventListener('click', runDiagnostics);
+    container.querySelector('#mchk-bt')?.addEventListener('click', () => {
+      state.setPanelFunction(panel.id, 'BT', { source: 'mainnet', interval: '15m', hours: 72, walk_forward: 4, autoRun: true });
+    });
+    container.querySelector('#mchk-strat')?.addEventListener('click', () => {
+      state.setPanelFunction(panel.id, 'STRAT');
+    });
+  }
+
+  runDiagnostics();
+  return { dispose() { disposed = true; } };
+}
+
 export function registerQuickTradePanels(register) {
+  register('TRADE', mountTradePanel);
   register('RISK', mountRiskPanel);
   register('STRAT', mountStratPanel);
   register('BT', mountBacktestPanel);
@@ -1067,5 +1477,6 @@ export function registerQuickTradePanels(register) {
   register('PERF', mountPerfPanel);
   register('BENCH', mountBenchPanel);
   register('CALC', mountCalcPanel);
+  register('MCHK', mountMchkPanel);
   register('HELP', mountHelpPanel);
 }

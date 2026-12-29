@@ -22,7 +22,7 @@ export function buildSuggestions(raw) {
   const out = [];
 
   if (!q) {
-    const featured = ['RISK', 'STRAT', 'MON', 'GP', 'BOOK', 'BT', 'WAL', 'PERF', 'CALC', 'FUND', 'EQS', 'HELP'];
+    const featured = ['TRADE', 'RISK', 'STRAT', 'MON', 'GP', 'BOOK', 'BT', 'CORR', 'MCHK', 'WAL', 'PERF', 'CALC', 'HELP'];
     for (const fn of featured) {
       const c = FUNCTION_CATALOG.find((x) => x.fn === fn);
       if (c) out.push({ cmd: c.fn, key: c.fn, tag: c.group, desc: c.desc });
@@ -43,7 +43,10 @@ export function buildSuggestions(raw) {
     { cmd: 'THEME CLASSIC', key: 'THEME', tag: 'CMD', desc: 'Switch theme: MODERN | CLASSIC' },
     { cmd: 'KILL', key: 'KILL', tag: 'DANGER', desc: 'Trigger emergency kill-switch & flatten all positions' },
     { cmd: 'STOP', key: 'STOP', tag: 'ENGINE', desc: 'Stop active QuickTrade session cleanly' },
+    { cmd: 'BT MAINNET 15M 168', key: 'BT MAINNET', tag: 'ENGINE', desc: 'Walk-forward backtest on REAL Hyperliquid Mainnet candles' },
     { cmd: 'BT WF 4', key: 'BT WF 4', tag: 'ENGINE', desc: 'Run 4-fold parallel walk-forward backtest across strategies' },
+    { cmd: 'BTC BUY', key: '<COIN> BUY/SELL', tag: 'ENGINE', desc: 'Open Risk-Gated Order Ticket pre-filled for Long or Short' },
+    { cmd: 'MCHK', key: 'MCHK', tag: 'ENGINE', desc: 'Run Hyperliquid Mainnet migration readiness checklist' },
     { cmd: 'EQS CHG>3 VOL>10M', key: 'EQS ...', tag: 'MARKET', desc: 'Run expression screener on live Mainnet perps' },
   ];
   for (const s of specials) {
@@ -123,15 +126,27 @@ export function executeCommand(raw, hooks = {}) {
     return true;
   }
 
-  // BT args e.g. "BT WF 4", "BT ADAPTIVE 4000"
+  // BT args e.g. "BT WF 4", "BT MAINNET 15M 168", "BT ADAPTIVE 4000"
   if (t0 === 'BT') {
     const extra = {};
     for (let i = 1; i < tokens.length; i++) {
       const tk = tokens[i].toUpperCase();
-      if (tk === 'WF' && tokens[i + 1]) {
+      if (tk === 'MAINNET' || tk === 'REAL') {
+        extra.source = 'mainnet';
+      } else if (tk === 'TESTNET') {
+        extra.source = 'testnet';
+      } else if (tk === 'SYNTH' || tk === 'SYNTHETIC') {
+        extra.source = 'synthetic';
+      } else if (INTERVAL_MAP[tk]) {
+        extra.interval = INTERVAL_MAP[tk];
+      } else if (tk === 'WF' && tokens[i + 1]) {
         extra.walk_forward = Math.max(1, Math.min(8, parseInt(tokens[++i], 10) || 4));
+      } else if (/^\d+H$/i.test(tk)) {
+        extra.hours = Math.max(6, Math.min(504, parseInt(tk, 10) || 168));
       } else if (/^\d+$/.test(tk)) {
-        extra.ticks = Math.max(400, Math.min(20000, parseInt(tk, 10)));
+        const val = parseInt(tk, 10);
+        if (extra.source && extra.source !== 'synthetic' && val <= 504) extra.hours = Math.max(6, val);
+        else extra.ticks = Math.max(400, Math.min(20000, val));
       } else if (['ALL', 'ADAPTIVE', 'MOMENTUM', 'DONCHIAN', 'DONCHIAN_BREAKOUT', 'RANGE_MR', 'MA_CROSS'].includes(tk)) {
         extra.strategy = (tk === 'DONCHIAN') ? 'donchian_breakout' : tk.toLowerCase();
       } else if (tk.includes(',')) {
@@ -140,6 +155,17 @@ export function executeCommand(raw, hooks = {}) {
     }
     extra.autoRun = true;
     state.setPanelFunction(active.id, 'BT', extra);
+    return true;
+  }
+
+  // Shorthand BUY / SELL / ORD -> TRADE ticket
+  if (t0 === 'BUY' || t0 === 'LONG' || t0 === 'SELL' || t0 === 'SHORT' || t0 === 'ORD') {
+    const side = (t0 === 'SELL' || t0 === 'SHORT') ? 'short' : 'long';
+    if (tokens[1]) {
+      state.setPanelSecurityAndFunction(active.id, normalizeCoin(tokens[1]), 'TRADE', { side });
+    } else {
+      state.setPanelFunction(active.id, 'TRADE', { side });
+    }
     return true;
   }
 
@@ -159,7 +185,10 @@ export function executeCommand(raw, hooks = {}) {
   const maybeFn = tokens[1] ? tokens[1].toUpperCase() : null;
   const maybeIv = tokens[2] ? INTERVAL_MAP[tokens[2].toUpperCase()] : null;
 
-  if (maybeFn && FN_SET.has(maybeFn)) {
+  if (maybeFn === 'BUY' || maybeFn === 'LONG' || maybeFn === 'SELL' || maybeFn === 'SHORT' || maybeFn === 'ORD') {
+    const side = (maybeFn === 'SELL' || maybeFn === 'SHORT') ? 'short' : 'long';
+    state.setPanelSecurityAndFunction(active.id, coin, 'TRADE', { side });
+  } else if (maybeFn && FN_SET.has(maybeFn)) {
     const extra = (maybeFn === 'GP' && maybeIv) ? { interval: maybeIv } : null;
     state.setPanelSecurityAndFunction(active.id, coin, maybeFn, extra);
   } else if (maybeFn && INTERVAL_MAP[maybeFn]) {

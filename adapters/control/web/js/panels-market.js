@@ -417,7 +417,13 @@ function mountFundPanel(container, panel) {
     `;
   }
 
-  const onClick = (e) => {
+  const onClick = async (e) => {
+    const closeCoin = e.target.closest('[data-port-close]')?.dataset.portClose;
+    if (closeCoin) {
+      e.stopPropagation();
+      await qtApi.closePosition(closeCoin);
+      return;
+    }
     const row = e.target.closest('tr[data-coin]');
     if (row) state.setPanelSecurity(panel.id, row.dataset.coin);
   };
@@ -472,7 +478,13 @@ function mountMostPanel(container, panel) {
     `;
   }
 
-  const onClick = (e) => {
+  const onClick = async (e) => {
+    const closeCoin = e.target.closest('[data-port-close]')?.dataset.portClose;
+    if (closeCoin) {
+      e.stopPropagation();
+      await qtApi.closePosition(closeCoin);
+      return;
+    }
     const row = e.target.closest('tr[data-coin]');
     if (row) state.setPanelSecurity(panel.id, row.dataset.coin);
   };
@@ -665,9 +677,10 @@ function mountDesPanel(container, panel) {
         </table>
       ` : `<div class="muted" style="padding:10px">Security <strong>${esc(panel.sec)}</strong> not found in loaded Mainnet universe yet.</div>`}
       <div class="btn-row">
-        <button class="kbtn kbtn-qt" data-go="CALC">OPEN IN SIZING CALC</button>
-        <button class="kbtn kbtn-fn" data-go="GP">OPEN CANDLE CHART</button>
-        <button class="kbtn kbtn-fn" data-go="BOOK">OPEN L2 ORDERBOOK</button>
+        <button class="kbtn kbtn-amber" data-go="TRADE">TRADE TICKET</button>
+        <button class="kbtn kbtn-qt" data-go="CALC">SIZING CALC</button>
+        <button class="kbtn kbtn-fn" data-go="GP">CANDLE CHART</button>
+        <button class="kbtn kbtn-fn" data-go="BOOK">L2 ORDERBOOK</button>
       </div>
     `;
   }
@@ -715,7 +728,7 @@ function mountPortPanel(container, panel) {
     qtBody.innerHTML = `
       <div class="sec-hdr"><span>QUICKTRADE C++20 ENGINE POSITIONS (${qtPos.length})</span><span>EQ ${fmtUsd(qtApi.status?.equity_usd)}</span></div>
       <table class="dt" style="margin-bottom:8px">
-        <thead><tr><th>ASSET</th><th>SIDE</th><th class="num">QTY</th><th class="num">ENTRY</th><th class="num">MARK</th><th class="num">STOP</th><th class="num">uPNL</th></tr></thead>
+        <thead><tr><th>ASSET</th><th>SIDE</th><th class="num">QTY</th><th class="num">ENTRY</th><th class="num">MARK</th><th class="num">STOP</th><th class="num">uPNL</th><th class="num">ACT</th></tr></thead>
         <tbody>
           ${qtPos.length ? qtPos.map((p) => `
             <tr class="clickable" data-coin="${esc(p.asset)}">
@@ -726,8 +739,9 @@ function mountPortPanel(container, panel) {
               <td class="num">${fmtPrice(p.mark_usd)}</td>
               <td class="num">${p.stop_usd > 0 ? fmtPrice(p.stop_usd) : '—'}${p.breakeven_armed ? ' <span class="up">BE</span>' : ''}</td>
               <td class="num ${clsSign(p.upnl_usd)} bold">${fmtUsd(p.upnl_usd, true)}</td>
+              <td class="num"><button class="panel-btn" data-port-close="${esc(p.asset)}">CLOSE</button></td>
             </tr>
-          `).join('') : `<tr><td colspan="7" class="muted">No active QuickTrade positions</td></tr>`}
+          `).join('') : `<tr><td colspan="8" class="muted">No active QuickTrade positions</td></tr>`}
         </tbody>
       </table>
     `;
@@ -801,7 +815,13 @@ function mountPortPanel(container, panel) {
   loadBtn.addEventListener('click', lookup);
   addrIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') lookup(); });
 
-  const onClick = (e) => {
+  const onClick = async (e) => {
+    const closeCoin = e.target.closest('[data-port-close]')?.dataset.portClose;
+    if (closeCoin) {
+      e.stopPropagation();
+      await qtApi.closePosition(closeCoin);
+      return;
+    }
     const row = e.target.closest('tr[data-coin]');
     if (row) state.setPanelSecurity(panel.id, row.dataset.coin);
   };
@@ -943,6 +963,181 @@ function mountAlertPanel(container, panel) {
 }
 
 // ---------------------------------------------------------------------------
+// 12. CORR <GO> — Live Mainnet Return Correlation & Realized Volatility Matrix
+// ---------------------------------------------------------------------------
+function mountCorrPanel(container, panel) {
+  let basket = 'BTC,ETH,SOL,HYPE,ARB,DOGE,SUI,AVAX';
+  let interval = '1h';
+  let loading = false;
+  let matrix = null;
+  let errMsg = '';
+  let disposed = false;
+
+  container.innerHTML = `
+    <div class="ctrl-bar" style="border:1px solid var(--border);margin-bottom:6px">
+      <label class="muted">BASKET</label>
+      <input id="corr-coins" class="qt-input" style="flex:1;min-width:170px" value="${esc(basket)}" />
+      <select id="corr-iv" class="qt-select">
+        <option value="15m">15m (72b)</option>
+        <option value="1h" selected>1h (72b)</option>
+        <option value="4h">4h (72b)</option>
+      </select>
+      <button id="corr-run" class="kbtn kbtn-amber">COMPUTE</button>
+    </div>
+    <div id="corr-body"></div>
+  `;
+
+  const coinsIn = container.querySelector('#corr-coins');
+  const ivSel = container.querySelector('#corr-iv');
+  const runBtn = container.querySelector('#corr-run');
+  const bodyEl = container.querySelector('#corr-body');
+
+  function corrBg(r, diag) {
+    if (diag) return '#1c2436';
+    if (r >= 0.75) return 'rgba(255, 67, 61, 0.42)';
+    if (r >= 0.45) return 'rgba(255, 160, 40, 0.28)';
+    if (r <= -0.35) return 'rgba(86, 200, 255, 0.30)';
+    return '#090b10';
+  }
+
+  function renderBody() {
+    if (disposed) return;
+    runBtn.disabled = loading;
+    runBtn.textContent = loading ? 'FETCHING...' : 'COMPUTE';
+    if (errMsg) {
+      bodyEl.innerHTML = `<div class="dn">${esc(errMsg)}</div>`;
+      return;
+    }
+    if (!matrix) {
+      bodyEl.innerHTML = `<div class="muted" style="padding:10px">Fetching live Hyperliquid Mainnet candles for correlation &amp; volatility analysis...</div>`;
+      return;
+    }
+    const { coins, corr, annVol } = matrix;
+    bodyEl.innerHTML = `
+      <div class="sec-hdr"><span>MAINNET LOG-RETURN CORRELATION MATRIX (${esc(interval)}, 72 BARS)</span><span class="dn">RED &gt;= 0.75 = CORRELATED OPEN HEAT RISK</span></div>
+      <table class="dt" style="margin-bottom:8px">
+        <thead>
+          <tr>
+            <th>COIN</th>
+            <th class="num">ANN VOL</th>
+            ${coins.map((c) => `<th class="num">${esc(c)}</th>`).join('')}
+          </tr>
+        </thead>
+        <tbody>
+          ${coins.map((c, i) => `
+            <tr class="clickable" data-coin="${esc(c)}">
+              <td class="amber bold">${esc(c)}</td>
+              <td class="num cyan bold">${annVol[i].toFixed(0)}%</td>
+              ${coins.map((_, j) => {
+                const v = corr[i][j];
+                return `<td class="num mono" style="background:${corrBg(v, i === j)}">${v.toFixed(2)}</td>`;
+              }).join('')}
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    `;
+  }
+
+  async function compute() {
+    basket = coinsIn.value.trim() || 'BTC,ETH,SOL,HYPE';
+    interval = ivSel.value || '1h';
+    const reqCoins = [...new Set(basket.split(',').map((s) => normalizeCoin(s)).filter(Boolean))].slice(0, 10);
+    if (reqCoins.length < 2) {
+      errMsg = 'Enter at least 2 comma-separated Mainnet coins';
+      renderBody();
+      return;
+    }
+    loading = true;
+    errMsg = '';
+    renderBody();
+    try {
+      const series = await Promise.all(
+        reqCoins.map(async (coin) => {
+          try {
+            const bars = await fetchCandles(coin, interval, 72);
+            const rets = new Map();
+            for (let i = 1; i < bars.length; i++) {
+              if (bars[i - 1].c > 0 && bars[i].c > 0) {
+                rets.set(bars[i].t, Math.log(bars[i].c / bars[i - 1].c));
+              }
+            }
+            return { coin, rets };
+          } catch (_) {
+            return { coin, rets: new Map() };
+          }
+        })
+      );
+      if (disposed) return;
+
+      const valid = series.filter((s) => s.rets.size >= 10);
+      if (valid.length < 2) {
+        errMsg = 'Could not load enough Mainnet candles for selected basket';
+        loading = false;
+        renderBody();
+        return;
+      }
+
+      const barsPerYear = interval === '15m' ? 35040 : interval === '4h' ? 2190 : 8760;
+      const n = valid.length;
+      const corr = Array.from({ length: n }, () => new Array(n).fill(0));
+      const annVol = new Array(n).fill(0);
+
+      for (let i = 0; i < n; i++) {
+        const vals = Array.from(valid[i].rets.values());
+        const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+        const variance = vals.reduce((a, b) => a + (b - mean) * (b - mean), 0) / Math.max(1, vals.length - 1);
+        annVol[i] = Math.sqrt(variance * barsPerYear) * 100;
+        corr[i][i] = 1;
+        for (let j = i + 1; j < n; j++) {
+          const xs = [], ys = [];
+          for (const [ts, rv] of valid[i].rets.entries()) {
+            if (valid[j].rets.has(ts)) {
+              xs.push(rv);
+              ys.push(valid[j].rets.get(ts));
+            }
+          }
+          let r = 0;
+          if (xs.length >= 5) {
+            const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
+            const my = ys.reduce((a, b) => a + b, 0) / ys.length;
+            let cov = 0, vx = 0, vy = 0;
+            for (let k = 0; k < xs.length; k++) {
+              const dx = xs[k] - mx, dy = ys[k] - my;
+              cov += dx * dy;
+              vx += dx * dx;
+              vy += dy * dy;
+            }
+            r = (vx > 0 && vy > 0) ? cov / Math.sqrt(vx * vy) : 0;
+          }
+          corr[i][j] = r;
+          corr[j][i] = r;
+        }
+      }
+      matrix = { coins: valid.map((v) => v.coin), corr, annVol };
+    } catch (err) {
+      if (!disposed) errMsg = err.message || 'Correlation fetch failed';
+    } finally {
+      if (!disposed) {
+        loading = false;
+        renderBody();
+      }
+    }
+  }
+
+  runBtn.addEventListener('click', compute);
+  coinsIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') compute(); });
+  const onClick = (e) => {
+    const row = e.target.closest('tr[data-coin]');
+    if (row) state.setPanelSecurity(panel.id, row.dataset.coin);
+  };
+  container.addEventListener('click', onClick);
+
+  compute();
+  return { dispose() { disposed = true; container.removeEventListener('click', onClick); } };
+}
+
+// ---------------------------------------------------------------------------
 // Entry Point called from app.js
 // ---------------------------------------------------------------------------
 export async function initMarketPlane({ registerPanel, updateFeedBadge, updateTickerTape }) {
@@ -955,6 +1150,7 @@ export async function initMarketPlane({ registerPanel, updateFeedBadge, updateTi
   registerPanel('EQS', mountEqsPanel);
   registerPanel('DES', mountDesPanel);
   registerPanel('PORT', mountPortPanel);
+  registerPanel('CORR', mountCorrPanel);
   registerPanel('W', mountWatchPanel);
   registerPanel('ALRT', mountAlertPanel);
 

@@ -9,6 +9,7 @@ class QuickTradeApi {
     this.listeners = new Map();
     this._timer = null;
     this._inFlight = false;
+    this._etag = null;
   }
 
   on(ev, fn) {
@@ -27,14 +28,14 @@ class QuickTradeApi {
 
   start() {
     this.fetchConfig();
-    this.pollStatus();
+    this.pollStatus(true);
     if (!this._timer) {
       this._timer = setInterval(() => {
-        if (!document.hidden) this.pollStatus();
-      }, 450);
+        if (!document.hidden) this.pollStatus(false);
+      }, 300);
     }
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) this.pollStatus();
+      if (!document.hidden) this.pollStatus(false);
     });
   }
 
@@ -54,19 +55,32 @@ class QuickTradeApi {
     return data;
   }
 
-  async pollStatus() {
+  async pollStatus(force = false) {
     if (this._inFlight) return;
     this._inFlight = true;
     try {
-      const data = await this._json('/api/status');
-      if (data && data.ok) {
+      const headers = { 'X-QuickTrade-Client': '1' };
+      if (!force && this._etag) headers['If-None-Match'] = this._etag;
+      const resp = await fetch('/api/status', { cache: 'no-store', headers });
+      if (resp.status === 304) {
+        if (!this.connected) {
+          this.connected = true;
+          this.lastError = '';
+          this.emit('conn', true);
+        }
+        return;
+      }
+      const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
+      if (resp.ok && data && data.ok) {
+        const et = resp.headers.get('ETag');
+        if (et) this._etag = et;
         this.status = data;
         this.connected = true;
         this.lastError = '';
         this.emit('status', data);
       } else {
         this.connected = false;
-        this.lastError = data?.error || 'status unavailable';
+        this.lastError = data?.error || `HTTP ${resp.status}`;
         this.emit('conn', false);
       }
     } catch (err) {
@@ -139,6 +153,33 @@ class QuickTradeApi {
   async runHlCheck(network = 'mainnet') {
     const q = network === 'testnet' ? '?network=testnet' : '?network=mainnet';
     return this._json(`/api/hl-check${q}`);
+  }
+
+  async previewRisk(payload) {
+    return this._json('/api/risk-preview', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  async submitManualOrder(payload) {
+    const data = await this._json('/api/order', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+    this._etag = null;
+    this.pollStatus(true);
+    return data;
+  }
+
+  async closePosition(asset) {
+    const data = await this._json('/api/close', {
+      method: 'POST',
+      body: JSON.stringify({ asset }),
+    });
+    this._etag = null;
+    this.pollStatus(true);
+    return data;
   }
 }
 

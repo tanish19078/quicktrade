@@ -778,6 +778,10 @@ nlohmann::json SessionController::status_json() const {
 }
 
 std::string SessionController::status_json_string() const {
+  return status_json_with_etag().first;
+}
+
+std::pair<std::string, std::string> SessionController::status_json_with_etag() const {
   std::lock_guard<std::mutex> sl(state_mu_);
   const bool cur_running = running_.load(std::memory_order_acquire);
   if (cached_status_version_ != telemetry_version_ || cached_status_running_ != cur_running) {
@@ -785,7 +789,9 @@ std::string SessionController::status_json_string() const {
     cached_status_version_ = telemetry_version_;
     cached_status_running_ = cur_running;
   }
-  return cached_status_json_;
+  std::string etag =
+      "\"v" + std::to_string(cached_status_version_) + "-" + (cur_running ? "1" : "0") + "\"";
+  return {cached_status_json_, std::move(etag)};
 }
 
 nlohmann::json SessionController::strategies_json() const {
@@ -928,6 +934,9 @@ nlohmann::json SessionController::run_backtest(const nlohmann::json& params) con
   const auto t0 = Clock::now();
 
   std::string strategy_req = "all";
+  std::string source = "synthetic";
+  std::string interval = "15m";
+  int hours = 168;
   int ticks_n = 2000;
   int wf_folds = 4;
   int funding_ppm = cfg_.limits.funding_rate_ppm;
@@ -937,6 +946,9 @@ nlohmann::json SessionController::run_backtest(const nlohmann::json& params) con
 
   try {
     strategy_req = params.value("strategy", std::string("all"));
+    source = params.value("source", std::string("synthetic"));
+    interval = params.value("interval", std::string("15m"));
+    hours = std::clamp(params.value("hours", 168), 6, 504);
     ticks_n = params.value("ticks", 2000);
     wf_folds = std::clamp(params.value("walk_forward", 4), 1, 8);
     funding_ppm = std::clamp(params.value("funding_ppm", cfg_.limits.funding_rate_ppm), -500, 500);
@@ -963,7 +975,23 @@ nlohmann::json SessionController::run_backtest(const nlohmann::json& params) con
     return {{"ok", false}, {"error", std::string("invalid backtest parameters: ") + e.what()}};
   }
 
-  const auto coins = resolve_assets(asset_helper);
+  if (source != "synthetic" && source != "mainnet" && source != "testnet") {
+    return {{"ok", false}, {"error", "invalid source: expected 'synthetic', 'mainnet', or 'testnet'"}};
+  }
+  if (source != "synthetic") {
+    const bool valid_iv = (interval == "1m" || interval == "3m" || interval == "5m" ||
+                           interval == "15m" || interval == "30m" || interval == "1h" ||
+                           interval == "4h");
+    if (!valid_iv) {
+      return {{"ok", false},
+              {"error", "invalid interval: expected 1m, 3m, 5m, 15m, 30m, 1h, or 4h"}};
+    }
+  }
+
+  auto coins = resolve_assets(asset_helper);
+  if (source != "synthetic" && coins.size() > 6) {
+    coins.resize(6);
+  }
   const int max_per_asset = std::max(400, 40'000 / static_cast<int>(coins.size()));
   ticks_n = std::clamp(ticks_n, 400, std::min(20'000, max_per_asset));
 
@@ -984,7 +1012,47 @@ nlohmann::json SessionController::run_backtest(const nlohmann::json& params) con
     targets.emplace_back(strategy_req, pp);
   }
 
-  auto ticks = app::SimRunner::make_multi_asset_ticks(ticks_n, seed, coins);
+  std::vector<schemas::v1::TickV1> ticks;
+  if (source == "synthetic") {
+    ticks = app::SimRunner::make_multi_asset_ticks(ticks_n, seed, coins);
+  } else {
+#ifdef QUICKTRADE_HAS_HYPERLIQUID
+    venue::CurlHttpTransport http;
+    core::SystemClock wall;
+    const std::int64_t end_ms = wall.now_ms();
+    const std::int64_t start_ms = end_ms - static_cast<std::int64_t>(hours) * 3600LL * 1000LL;
+    const bool use_mainnet = (source == "mainnet");
+    for (const auto& coin : coins) {
+      auto cres = venue::HyperliquidExecutor::fetch_candles(http, coin, interval, start_ms, end_ms,
+                                                            use_mainnet, /*timeout_ms=*/12000);
+      if (!cres.has_value()) {
+        return {{"ok", false},
+                {"error", "Hyperliquid candle fetch failed for " + coin + ": " +
+                              cres.error().message}};
+      }
+      ticks.reserve(ticks.size() + cres->size());
+      for (const auto& c : *cres) {
+        if (c.close_micro <= 0) continue;
+        schemas::v1::TickV1 tk;
+        tk.at_ns = c.close_ms * 1'000'000LL;
+        tk.base = coin;
+        tk.mark_micro = c.close_micro;
+        tk.bid_micro = c.close_micro;
+        tk.ask_micro = c.close_micro;
+        ticks.push_back(std::move(tk));
+      }
+    }
+    if (ticks.size() < 40) {
+      return {{"ok", false}, {"error", "insufficient Hyperliquid candles returned for backtest"}};
+    }
+    std::sort(ticks.begin(), ticks.end(), [](const schemas::v1::TickV1& a, const schemas::v1::TickV1& b) {
+      if (a.at_ns != b.at_ns) return a.at_ns < b.at_ns;
+      return a.base < b.base;
+    });
+#else
+    return {{"ok", false}, {"error", "Hyperliquid support not compiled for live candle backtest"}};
+#endif
+  }
 
   nlohmann::json rows = nlohmann::json::array();
   for (const auto& [sname, spath] : targets) {
@@ -1062,6 +1130,9 @@ nlohmann::json SessionController::run_backtest(const nlohmann::json& params) con
   return {
       {"ok", true},
       {"elapsed_ms", elapsed_ms},
+      {"source", source},
+      {"interval", source == "synthetic" ? "30s" : interval},
+      {"hours", source == "synthetic" ? 0 : hours},
       {"assets", coins},
       {"ticks", ticks.size()},
       {"walk_forward", wf_folds},
@@ -1139,7 +1210,11 @@ nlohmann::json SessionController::run_hl_info_check(bool mainnet) const {
 HttpReply SessionController::handle_request(const HttpRequest& req,
                                             std::string_view dashboard_html) {
   if (req.method == "GET" && req.path == "/api/status") {
-    return HttpReply::json(200, status_json_string());
+    auto [body, etag] = status_json_with_etag();
+    if (!req.if_none_match.empty() && req.if_none_match == etag) {
+      return HttpReply::not_modified(std::move(etag));
+    }
+    return HttpReply::json(200, std::move(body), std::move(etag));
   }
   if (req.method == "GET" && req.path == "/api/strategies") {
     return HttpReply::json(200, strategies_json().dump());

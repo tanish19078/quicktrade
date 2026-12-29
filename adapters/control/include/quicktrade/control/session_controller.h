@@ -54,6 +54,7 @@ class SessionController {
   bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
   nlohmann::json status_json() const;
   std::string status_json_string() const;
+  std::pair<std::string, std::string> status_json_with_etag() const;
   nlohmann::json strategies_json() const;
   nlohmann::json journal_json(std::size_t limit = 80) const;
   nlohmann::json run_backtest(const nlohmann::json& params) const;

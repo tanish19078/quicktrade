@@ -500,6 +500,32 @@ TEST(ControlApiTest, SanitizesBacktestInputsAndHandlesTypeErrorsAs400) {
   const auto j = nlohmann::json::parse(sol_bt.body);
   ASSERT_EQ(j["assets"].size(), 1u);
   EXPECT_EQ(j["assets"][0].get<std::string>(), "SOL");
+  EXPECT_EQ(j["source"].get<std::string>(), "synthetic");
+
+  // Invalid backtest source / interval rejected cleanly with 400.
+  EXPECT_EQ(ctrl.handle_request({"POST", "/api/backtest", "", R"({"source":"mars"})"}, kDashboardHtml)
+                .status,
+            400);
+  EXPECT_EQ(ctrl.handle_request(
+                    {"POST", "/api/backtest", "", R"({"source":"mainnet","interval":"99y"})"},
+                    kDashboardHtml)
+                .status,
+            400);
+
+  // GET /api/status supports ETag / If-None-Match -> 304 Not Modified.
+  const auto first = ctrl.handle_request({"GET", "/api/status", "", ""}, kDashboardHtml);
+  ASSERT_EQ(first.status, 200);
+  ASSERT_FALSE(first.etag.empty());
+
+  HttpRequest cond{"GET", "/api/status", "", ""};
+  cond.if_none_match = first.etag;
+  const auto cached = ctrl.handle_request(cond, kDashboardHtml);
+  EXPECT_EQ(cached.status, 304);
+  EXPECT_TRUE(cached.body.empty());
+  EXPECT_EQ(cached.etag, first.etag);
+  const std::string wire304 = serialize_http_reply(cached);
+  EXPECT_NE(wire304.find("HTTP/1.1 304 Not Modified"), std::string::npos);
+  EXPECT_NE(wire304.find("ETag: " + first.etag), std::string::npos);
 }
 
 }  // namespace

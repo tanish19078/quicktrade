@@ -24,21 +24,26 @@ struct HttpRequest {
   std::string origin;        // lowercased Origin header (CSRF guard)
   std::string content_type;  // lowercased Content-Type header
   std::string client_header; // X-QuickTrade-Client header if present
+  std::string if_none_match; // raw If-None-Match header for conditional GET 304
 };
 
 struct HttpReply {
   int status{200};
   std::string content_type{"application/json; charset=utf-8"};
   std::string body;
+  std::string etag;
 
-  static HttpReply json(int code, std::string payload) {
-    return {code, "application/json; charset=utf-8", std::move(payload)};
+  static HttpReply json(int code, std::string payload, std::string etag = {}) {
+    return {code, "application/json; charset=utf-8", std::move(payload), std::move(etag)};
   }
   static HttpReply html(int code, std::string payload) {
-    return {code, "text/html; charset=utf-8", std::move(payload)};
+    return {code, "text/html; charset=utf-8", std::move(payload), {}};
   }
   static HttpReply asset(int code, std::string content_type, std::string payload) {
-    return {code, std::move(content_type), std::move(payload)};
+    return {code, std::move(content_type), std::move(payload), {}};
+  }
+  static HttpReply not_modified(std::string etag) {
+    return {304, "application/json; charset=utf-8", {}, std::move(etag)};
   }
   static HttpReply error(int code, std::string_view msg);
 };

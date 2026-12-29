@@ -124,6 +124,7 @@ const char* status_phrase(int code) noexcept {
   switch (code) {
     case 200: return "OK";
     case 204: return "No Content";
+    case 304: return "Not Modified";
     case 400: return "Bad Request";
     case 403: return "Forbidden";
     case 404: return "Not Found";
@@ -266,6 +267,11 @@ std::optional<HttpRequest> parse_http_request(std::string_view raw) {
       req.content_type = trim_lower(hline.substr(13));
     } else if (iequals_prefix(hline, "x-quicktrade-client:")) {
       req.client_header = trim_lower(hline.substr(20));
+    } else if (iequals_prefix(hline, "if-none-match:")) {
+      std::string_view v = hline.substr(14);
+      while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.remove_prefix(1);
+      while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.remove_suffix(1);
+      req.if_none_match = std::string(v);
     }
     if (eol == std::string_view::npos) break;
     hpos = eol + 2;
@@ -309,19 +315,27 @@ std::optional<HttpReply> validate_loopback_security(const HttpRequest& req,
 
 std::string serialize_http_reply(const HttpReply& reply) {
   std::string out;
-  out.reserve(reply.body.size() + 256);
+  out.reserve(reply.body.size() + 300);
   out += "HTTP/1.1 ";
   out += std::to_string(reply.status);
   out += ' ';
   out += status_phrase(reply.status);
-  out += "\r\nContent-Type: ";
-  out += reply.content_type;
-  out += "\r\nContent-Length: ";
-  out += std::to_string(reply.body.size());
+  if (reply.status != 304 && reply.status != 204) {
+    out += "\r\nContent-Type: ";
+    out += reply.content_type;
+    out += "\r\nContent-Length: ";
+    out += std::to_string(reply.body.size());
+  }
+  if (!reply.etag.empty()) {
+    out += "\r\nETag: ";
+    out += reply.etag;
+  }
   out += "\r\nCache-Control: no-store";
   out += "\r\nX-Content-Type-Options: nosniff";
   out += "\r\nConnection: close\r\n\r\n";
-  out += reply.body;
+  if (reply.status != 304 && reply.status != 204) {
+    out += reply.body;
+  }
   return out;
 }
 

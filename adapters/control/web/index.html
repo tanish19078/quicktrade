@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QuickTrade Terminal — Hyperliquid Mainnet + C++20 Risk Engine</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body class="theme-modern">
+  <div id="terminal">
+    <!-- Row 1: Bloomberg Function & Sector Keyboard Bar -->
+    <header id="key-bar" class="bar">
+      <div class="bar-group">
+        <button id="btn-cancel" class="kbtn kbtn-red" title="Cancel / Reset command (Esc)">CANCEL</button>
+        <button id="btn-back" class="kbtn kbtn-green" title="Previous security/function">BACK</button>
+      </div>
+      <div class="bar-sep"></div>
+      <div id="sector-bar" class="bar-group">
+        <button class="kbtn kbtn-yellow active" data-sector="ALL">ALL</button>
+        <button class="kbtn kbtn-yellow" data-sector="CRYPTO">CRYPTO</button>
+        <button class="kbtn kbtn-yellow" data-sector="EQUITY">EQUITY</button>
+        <button class="kbtn kbtn-yellow" data-sector="INDEX">INDEX</button>
+        <button class="kbtn kbtn-yellow" data-sector="CMDTY">CMDTY</button>
+        <button class="kbtn kbtn-yellow" data-sector="CURNCY">CURNCY</button>
+        <button class="kbtn kbtn-yellow" data-sector="PRE-IPO">PRE-IPO</button>
+      </div>
+      <div class="bar-sep"></div>
+      <div id="fn-bar" class="bar-group">
+        <button class="kbtn kbtn-fn" data-fn="MON" title="Multi-sector market monitor">MON</button>
+        <button class="kbtn kbtn-fn" data-fn="GP" title="Candlestick chart + QuickTrade SL/BE overlays">GP</button>
+        <button class="kbtn kbtn-fn" data-fn="BOOK" title="L2 Orderbook depth & trade tape">BOOK</button>
+        <button class="kbtn kbtn-fn" data-fn="FUND" title="Funding rates & history">FUND</button>
+        <button class="kbtn kbtn-fn" data-fn="MOST" title="24H top gainers & losers">MOST</button>
+        <button class="kbtn kbtn-fn" data-fn="IMAP" title="Market heatmap by sector">IMAP</button>
+        <button class="kbtn kbtn-fn" data-fn="EQS" title="Expression market screener">EQS</button>
+        <button class="kbtn kbtn-fn" data-fn="DES" title="Security description & QuickTrade caps">DES</button>
+        <button class="kbtn kbtn-fn" data-fn="PORT" title="Positions & address inspector">PORT</button>
+        <span class="bar-sep-inline"></span>
+        <button class="kbtn kbtn-qt" data-fn="RISK" title="QuickTrade survival risk cockpit">RISK</button>
+        <button class="kbtn kbtn-qt" data-fn="STRAT" title="Session launcher & strategy switcher">STRAT</button>
+        <button class="kbtn kbtn-qt" data-fn="BT" title="Parallel walk-forward backtester">BT</button>
+        <button class="kbtn kbtn-qt" data-fn="WAL" title="SQLite WAL crash-recovery inspector">WAL</button>
+        <button class="kbtn kbtn-qt" data-fn="PERF" title="Live equity & drawdown curve">PERF</button>
+        <button class="kbtn kbtn-qt" data-fn="BENCH" title="C++20 hot-path throughput benchmark">BENCH</button>
+        <button class="kbtn kbtn-qt" data-fn="CALC" title="Fixed-point sizing & BE/trail calculator">CALC</button>
+        <button class="kbtn kbtn-fn" data-fn="HELP" title="Commands & shortcuts">HELP</button>
+      </div>
+      <div class="bar-spacer"></div>
+      <div class="bar-group">
+        <button id="btn-kill-global" class="kbtn kbtn-kill" title="Emergency Kill Switch — Flatten all & HALT">KILL</button>
+      </div>
+    </header>
+
+    <!-- Row 2: Layout Presets, Theme/Zoom & Live Engine State -->
+    <div id="tool-bar" class="bar">
+      <div class="bar-group">
+        <span class="brand-tag">QUICKTRADE<span class="brand-sub">TERMINAL</span></span>
+        <span id="active-panel-badge" class="pill pill-amber">P1</span>
+      </div>
+      <div class="bar-sep"></div>
+      <div id="layout-bar" class="bar-group" title="Workspace layout presets">
+        <span class="bar-label">LAYOUT</span>
+        <button class="tbtn" data-layout="1" title="Single full panel">1</button>
+        <button class="tbtn" data-layout="2" title="2 side-by-side panels">2</button>
+        <button class="tbtn" data-layout="12" title="1 large left + 2 stacked right">1+2</button>
+        <button class="tbtn active" data-layout="4" title="4-panel 2x2 grid">4</button>
+        <button class="tbtn" data-layout="top" title="Wide chart on top + 2 below">TOP</button>
+        <button class="tbtn" data-layout="6" title="6-panel 3x2 grid">6</button>
+        <button class="tbtn" data-layout="free" title="Free draggable floating windows">FREE</button>
+      </div>
+      <div class="bar-sep"></div>
+      <div class="bar-group">
+        <button id="btn-display" class="tbtn" title="Theme & zoom display settings">DISPLAY</button>
+        <button id="btn-max-active" class="tbtn" title="Toggle maximize active panel (Alt+M)">MAX</button>
+      </div>
+      <div class="bar-spacer"></div>
+      <div class="bar-group">
+        <span id="badge-feed" class="pill pill-muted" title="Hyperliquid Mainnet public WebSocket">HL MAINNET: INIT</span>
+        <span id="badge-engine" class="pill pill-muted" title="Native C++20 engine state">ENGINE: IDLE</span>
+        <span id="badge-mainnet-lock" class="pill pill-warn" title="C++ execution mainnet guard">EXEC: TESTNET-ONLY</span>
+        <span id="clock-utc" class="clock-readout">--:--:-- UTC</span>
+      </div>
+    </div>
+
+    <!-- Row 3: Bloomberg <GO> Command Bar -->
+    <div id="cmd-bar" class="bar">
+      <span class="cmd-prompt">&gt;</span>
+      <div class="cmd-wrap">
+        <input id="cmd-input" type="text" autocomplete="off" spellcheck="false"
+               placeholder="Type ticker or command: BTC GP 15M, ETH BOOK, RISK, STRAT, BT WF 4, EQS CHG>3, WAL, KILL  (press /)" />
+        <div id="cmd-dropdown" class="cmd-dropdown hidden"></div>
+      </div>
+      <button id="btn-go" class="kbtn kbtn-amber">GO</button>
+      <span id="cmd-sec-hint" class="cmd-hint">ACTIVE: BTC · LINK A</span>
+    </div>
+
+    <!-- Main Multi-Panel Workspace -->
+    <main id="workspace" class="workspace layout-4"></main>
+
+    <!-- Scrolling Multi-Sector Ticker Tape -->
+    <div id="ticker-tape" class="ticker-tape">
+      <div id="ticker-track" class="ticker-track">
+        <span class="tape-item muted">Connecting to Hyperliquid Mainnet public market stream &amp; QuickTrade local C++20 engine...</span>
+      </div>
+    </div>
+
+    <!-- Bottom Status Strip -->
+    <footer id="status-bar" class="bar status-bar">
+      <span id="st-ws" class="st-item"><span class="dot dot-warn"></span>HL MAINNET PUBLIC WS</span>
+      <span id="st-qt" class="st-item"><span class="dot dot-warn"></span>C++20 LOOPBACK 127.0.0.1</span>
+      <span id="st-eq" class="st-item mono">EQ $0.00 · P&amp;L $0.00 · HEAT $0.00</span>
+      <span class="bar-spacer"></span>
+      <span class="st-item muted">/ CMD · ESC CANCEL · ALT+1..6 PANEL · ALT+M MAX · CLICK ROW = SYNC LINK GROUP</span>
+    </footer>
+  </div>
+
+  <!-- Display Settings Modal -->
+  <div id="modal-display" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-hdr">
+        <span>DISPLAY SETTINGS</span>
+        <button class="mbtn-close" data-close="modal-display">X</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <label>TERMINAL THEME</label>
+          <div class="btn-row">
+            <button class="tbtn" data-set-theme="modern">MODERN DARK (#000 / #8C0D14)</button>
+            <button class="tbtn" data-set-theme="classic">RETRO CLASSIC (#000818 / #14296B)</button>
+          </div>
+        </div>
+        <div class="form-row">
+          <label>DENSITY / ZOOM (<span id="zoom-val">100%</span>)</label>
+          <div class="btn-row">
+            <button class="tbtn" data-set-zoom="0.85">85%</button>
+            <button class="tbtn" data-set-zoom="0.92">92%</button>
+            <button class="tbtn" data-set-zoom="1">100%</button>
+            <button class="tbtn" data-set-zoom="1.1">110%</button>
+            <button class="tbtn" data-set-zoom="1.2">120%</button>
+          </div>
+        </div>
+        <div class="form-row">
+          <label>WORKSPACE</label>
+          <div class="btn-row">
+            <button id="btn-reset-ws" class="kbtn kbtn-red">RESET DEFAULT LAYOUT</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Emergency Kill Confirmation Modal -->
+  <div id="modal-kill" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-danger">
+      <div class="modal-hdr modal-hdr-danger">
+        <span>EMERGENCY KILL SWITCH &amp; FLATTEN ALL</span>
+        <button class="mbtn-close" data-close="modal-kill">X</button>
+      </div>
+      <div class="modal-body">
+        <p class="danger-copy">
+          This triggers <strong>POST /api/kill</strong> on the native C++20 engine:
+          arms <code>KillSwitch</code>, transitions <code>StateMachine -> FLATTENING -> HALTED</code>,
+          and submits reduce-only flatten orders for all open positions.
+        </p>
+        <div class="btn-row right">
+          <button class="tbtn" data-close="modal-kill">CANCEL</button>
+          <button id="btn-confirm-kill" class="kbtn kbtn-kill">CONFIRM KILL &amp; FLATTEN</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

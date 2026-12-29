@@ -528,4 +528,84 @@ TEST(ControlApiTest, SanitizesBacktestInputsAndHandlesTypeErrorsAs400) {
   EXPECT_NE(wire304.find("ETag: " + first.etag), std::string::npos);
 }
 
+TEST(ControlApiTest, PreTradeRiskPreviewAndRiskGatedManualOrderLifecycle) {
+  auto cfg = make_test_config();
+  cfg.limits.breakeven_trigger_r_bps = 12000;
+  cfg.limits.max_portfolio_open_risk_bps = 2000;
+  SessionController ctrl(cfg, /*allow_mainnet=*/false);
+
+  // 1. Pre-trade preview: valid auto-sized long approves with 1.2R breakeven above entry.
+  const auto prev_ok = ctrl.handle_request(
+      {"POST", "/api/risk-preview", "",
+       R"({"asset":"BTC","side":"long","entry_usd":60000,"stop_usd":59000,"qty":0})"},
+      kDashboardHtml);
+  ASSERT_EQ(prev_ok.status, 200);
+  const auto pj = nlohmann::json::parse(prev_ok.body);
+  EXPECT_TRUE(pj["ok"].get<bool>());
+  EXPECT_EQ(pj["outcome"].get<std::string>(), "approve");
+  EXPECT_GT(pj["notional_usd"].get<double>(), 0.0);
+  EXPECT_GT(pj["breakeven_trigger_usd"].get<double>(), 60000.0);
+
+  // 2. Pre-trade preview: wrong-side stop geometry rejected by real C++ RiskEngine.
+  const auto prev_bad = ctrl.handle_request(
+      {"POST", "/api/risk-preview", "",
+       R"({"asset":"BTC","side":"long","entry_usd":60000,"stop_usd":61000,"qty":0})"},
+      kDashboardHtml);
+  ASSERT_EQ(prev_bad.status, 200);
+  EXPECT_EQ(nlohmann::json::parse(prev_bad.body)["outcome"].get<std::string>(), "reject");
+
+  // 3. Manual order when idle returns 409 Conflict.
+  const auto idle_ord = ctrl.handle_request(
+      {"POST", "/api/order", "",
+       R"({"asset":"BTC","side":"long","entry_usd":60000,"stop_usd":59000,"qty":0})"},
+      kDashboardHtml);
+  EXPECT_EQ(idle_ord.status, 409);
+
+  // 4. Start paced sim session -> submit risk-gated manual LONG -> verify open -> verify stacking blocked -> close single position.
+  const auto started = ctrl.handle_request(
+      {"POST", "/api/start", "",
+       R"({"mode":"sim","strategy":"ma_cross","asset":"BTC","ticks":6000,"ticks_per_step":10,"step_delay_ms":15})"},
+      kDashboardHtml);
+  ASSERT_EQ(started.status, 200);
+
+  // Wait until at least 1 tick has published a live price.
+  double live_px = 0.0;
+  const auto wait_px = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (live_px <= 0.0 && std::chrono::steady_clock::now() < wait_px) {
+    live_px = ctrl.status_json()["last_price_usd"].get<double>();
+    if (live_px <= 0.0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_GT(live_px, 1000.0);
+
+  const nlohmann::json ord_req = {
+      {"asset", "BTC"},
+      {"side", "long"},
+      {"entry_usd", live_px},
+      {"stop_usd", live_px * 0.96},
+      {"tp_usd", live_px * 1.08},
+      {"qty", 0},
+  };
+  const auto ord_rep =
+      ctrl.handle_request({"POST", "/api/order", "", ord_req.dump()}, kDashboardHtml);
+  ASSERT_EQ(ord_rep.status, 200) << ord_rep.body;
+  const auto oj = nlohmann::json::parse(ord_rep.body);
+  EXPECT_TRUE(oj["ok"].get<bool>());
+  EXPECT_EQ(oj["exec_status"].get<std::string>(), "filled");
+
+  // Duplicate position on BTC rejected by RiskEngine single-position guard.
+  const auto dup_rep =
+      ctrl.handle_request({"POST", "/api/order", "", ord_req.dump()}, kDashboardHtml);
+  EXPECT_EQ(dup_rep.status, 422);
+  EXPECT_EQ(nlohmann::json::parse(dup_rep.body)["outcome"].get<std::string>(), "reject");
+
+  // Single-position close closes BTC cleanly while keeping session LIVE.
+  const auto close_rep =
+      ctrl.handle_request({"POST", "/api/close", "", R"({"asset":"BTC"})"}, kDashboardHtml);
+  ASSERT_EQ(close_rep.status, 200) << close_rep.body;
+  EXPECT_TRUE(nlohmann::json::parse(close_rep.body)["ok"].get<bool>());
+  EXPECT_TRUE(ctrl.is_running());
+
+  ctrl.stop_session();
+}
+
 }  // namespace

@@ -133,6 +133,31 @@ ExecutionReportV1 OrderManager::flatten_all(const account::Account& account) {
   return cancel;
 }
 
+ExecutionReportV1 OrderManager::close_position(const account::Account& account,
+                                               std::string_view asset_base) {
+  ExecutionReportV1 rep;
+  rep.at_ns = clock_.now_ns();
+  if (!sm_.allows_flatten()) {
+    rep.status = ExecutionStatusV1::RejectedNotLive;
+    rep.detail = std::string("state=") + app::to_string(sm_.state());
+    journal_report_(rep);
+    return rep;
+  }
+  const auto pos = account.position_for(core::Asset{std::string(asset_base)});
+  if (!pos.has_value() || pos->is_flat()) {
+    rep.status = ExecutionStatusV1::Cancelled;
+    rep.detail = "no open position for " + std::string(asset_base);
+    journal_report_(rep);
+    return rep;
+  }
+  rep = executor_.close(pos->asset.base,
+                        pos->side == core::PositionSide::Long ? "long" : "short",
+                        pos->quantity);
+  if (rep.at_ns == 0) rep.at_ns = clock_.now_ns();
+  journal_report_(rep);
+  return rep;
+}
+
 OrderManager::ReconcileSummary OrderManager::reconcile_unresolved(
     const std::unordered_set<std::string>& live_ids) {
   ReconcileSummary sum;

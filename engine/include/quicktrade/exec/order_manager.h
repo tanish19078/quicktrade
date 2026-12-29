@@ -36,6 +36,11 @@ class OrderManager {
   // Used by the kill-switch path; safe to call from any state >= LIVE.
   schemas::v1::ExecutionReportV1 flatten_all(const account::Account& account);
 
+  // Close a single open position by asset symbol (reduce-only, journaled).
+  // Allowed only when StateMachine::allows_flatten() permits closing exposure.
+  schemas::v1::ExecutionReportV1 close_position(const account::Account& account,
+                                                std::string_view asset_base);
+
   struct ReconcileSummary {
     std::size_t reconciled_live{0};
     std::size_t abandoned{0};

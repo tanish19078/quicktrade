@@ -3,10 +3,12 @@
 #include <nlohmann/json.hpp>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -17,6 +19,7 @@
 #include "quicktrade/control/http_server.h"
 #include "quicktrade/core/result.h"
 #include "quicktrade/core/types.h"
+#include "quicktrade/schemas/v1.h"
 
 namespace quicktrade::control {
 
@@ -58,6 +61,9 @@ class SessionController {
   nlohmann::json strategies_json() const;
   nlohmann::json journal_json(std::size_t limit = 80) const;
   nlohmann::json run_backtest(const nlohmann::json& params) const;
+  nlohmann::json preview_risk(const nlohmann::json& params) const;
+  nlohmann::json submit_manual_order(const nlohmann::json& params);
+  nlohmann::json close_single_position(const nlohmann::json& params);
   nlohmann::json run_quick_benchmark() const;
   nlohmann::json run_hl_info_check(bool mainnet = true) const;
 
@@ -136,9 +142,33 @@ class SessionController {
     std::deque<EventEntry> recent_events;
   };
 
+  struct PendingManualAction {
+    enum class Type { SubmitIntent, ClosePosition };
+    Type type{Type::SubmitIntent};
+    schemas::v1::IntentV1 intent;
+    std::string close_asset;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done{false};
+    nlohmann::json response;
+
+    void finish(nlohmann::json resp) {
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        if (done) return;
+        response = std::move(resp);
+        done = true;
+      }
+      cv.notify_all();
+    }
+  };
+
   std::string resolve_params_path_(std::string_view strategy_name) const;
   void push_event_(std::string level, std::string msg);
   void record_equity_point_(std::uint64_t tick, core::Money equity_micro, core::Price px_micro);
+  void reject_pending_manual_actions_(std::string_view msg);
+  std::vector<std::shared_ptr<PendingManualAction>> drain_manual_actions_();
   void run_sim_loop_(StartSessionRequest req, std::string params_path);
 #ifdef QUICKTRADE_HAS_HYPERLIQUID
   void run_hl_loop_(StartSessionRequest req, std::string params_path, std::string priv_hex);
@@ -163,6 +193,9 @@ class SessionController {
   mutable std::uint64_t cached_status_version_{0};
   mutable bool cached_status_running_{false};
   mutable std::string cached_status_json_;
+
+  std::mutex manual_mu_;
+  std::deque<std::shared_ptr<PendingManualAction>> manual_queue_;
 };
 
 }  // namespace quicktrade::control

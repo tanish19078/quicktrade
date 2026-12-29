@@ -98,11 +98,31 @@ struct HyperliquidSessionSummary {
   core::Money final_equity_micro{0};
 };
 
+struct HyperliquidManualResult {
+  bool ok{false};
+  std::string outcome;     // "approve" | "resize" | "reject" | "closed" | "error"
+  std::string reason;      // exact RiskReasonV1 or status string
+  std::string detail;
+  std::string exec_status;
+  core::Qty qty_nano{0};
+  core::Price avg_fill_micro{0};
+};
+
+struct HyperliquidManualAction {
+  enum class Type { SubmitIntent, ClosePosition };
+  Type type{Type::SubmitIntent};
+  schemas::v1::IntentV1 intent;
+  std::string close_asset;
+  std::function<void(HyperliquidManualResult)> complete;
+};
+
 struct HyperliquidSessionCallbacks {
   // Structured lifecycle/event callback ("info" | "ok" | "warn" | "error").
   std::function<void(std::string_view level, std::string_view msg)> on_event;
   // Telemetry update callback fired on state transitions, batches, reconciles, and shutdown.
   std::function<void(const HyperliquidSessionSnapshot&)> on_telemetry;
+  // Optional callback invoked on the session loop to drain risk-gated manual intents/closes.
+  std::function<void(std::vector<HyperliquidManualAction>&)> drain_manual_actions;
   // Optional interruptible sleep override for REST polling mode (defaults to 50ms-sliced sleep).
   std::function<void(int ms, const std::atomic<bool>& stop_req,
                      const std::atomic<bool>& kill_req)>

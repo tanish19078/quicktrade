@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -103,6 +104,22 @@ bool wait_readable(NativeSocket fd, int timeout_ms) {
 #endif
 }
 
+bool wait_writable(NativeSocket fd, int timeout_ms) {
+#ifdef _WIN32
+  WSAPOLLFD pfd{};
+  pfd.fd = fd;
+  pfd.events = POLLOUT;
+  const int rc = WSAPoll(&pfd, 1, timeout_ms);
+  return rc > 0 && ((pfd.revents & (POLLOUT | POLLHUP | POLLERR)) != 0);
+#else
+  struct pollfd pfd{};
+  pfd.fd = fd;
+  pfd.events = POLLOUT;
+  const int rc = ::poll(&pfd, 1, timeout_ms);
+  return rc > 0 && ((pfd.revents & (POLLOUT | POLLHUP | POLLERR)) != 0);
+#endif
+}
+
 const char* status_phrase(int code) noexcept {
   switch (code) {
     case 200: return "OK";
@@ -111,10 +128,53 @@ const char* status_phrase(int code) noexcept {
     case 403: return "Forbidden";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
+    case 408: return "Request Timeout";
     case 409: return "Conflict";
+    case 413: return "Payload Too Large";
+    case 429: return "Too Many Requests";
     case 500: return "Internal Server Error";
+    case 502: return "Bad Gateway";
+    case 503: return "Service Unavailable";
     default: return "OK";
   }
+}
+
+std::string trim_lower(std::string_view sv) {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+  std::string out(sv);
+  for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return out;
+}
+
+bool is_loopback_host(std::string_view host) {
+  if (host.empty()) return true;
+  if (host.front() == '[') {
+    const auto rb = host.find(']');
+    if (rb == std::string_view::npos) return false;
+    const std::string_view inner = host.substr(1, rb - 1);
+    return inner == "::1";
+  }
+  const auto colon = host.find(':');
+  const std::string_view name = (colon == std::string_view::npos) ? host : host.substr(0, colon);
+  return name == "127.0.0.1" || name == "localhost";
+}
+
+bool is_loopback_origin(std::string_view origin) {
+  if (origin.empty()) return true;
+  constexpr std::string_view kPrefixes[] = {
+      "http://127.0.0.1",
+      "http://localhost",
+      "http://[::1]",
+  };
+  for (std::string_view p : kPrefixes) {
+    if (origin.size() >= p.size() && origin.substr(0, p.size()) == p) {
+      if (origin.size() == p.size()) return true;
+      const char next = origin[p.size()];
+      if (next == ':' || next == '/') return true;
+    }
+  }
+  return false;
 }
 
 bool iequals_prefix(std::string_view line, std::string_view key) {
@@ -128,7 +188,8 @@ bool iequals_prefix(std::string_view line, std::string_view key) {
   return true;
 }
 
-std::size_t extract_content_length(std::string_view headers) {
+std::optional<std::size_t> extract_content_length(std::string_view headers, bool& overflow) {
+  overflow = false;
   std::size_t pos = 0;
   while (pos < headers.size()) {
     const std::size_t eol = headers.find("\r\n", pos);
@@ -137,11 +198,20 @@ std::size_t extract_content_length(std::string_view headers) {
     if (iequals_prefix(line, "content-length:")) {
       std::string_view v = line.substr(15);
       while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.remove_prefix(1);
+      while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.remove_suffix(1);
+      if (v.empty()) return std::nullopt;
       std::size_t len = 0;
       for (char c : v) {
-        if (!std::isdigit(static_cast<unsigned char>(c))) break;
+        if (!std::isdigit(static_cast<unsigned char>(c))) return std::nullopt;
+        if (len > (kMaxRequestBytes / 10) + 1) {
+          overflow = true;
+          return kMaxRequestBytes + 1;
+        }
         len = len * 10 + static_cast<std::size_t>(c - '0');
-        if (len > kMaxRequestBytes) return kMaxRequestBytes;
+        if (len > kMaxRequestBytes) {
+          overflow = true;
+          return kMaxRequestBytes + 1;
+        }
       }
       return len;
     }
@@ -182,11 +252,59 @@ std::optional<HttpRequest> parse_http_request(std::string_view raw) {
     req.query = std::string(target.substr(qpos + 1));
   }
 
+  const std::string_view hdr_block = raw.substr(line_end + 2, hdr_end - (line_end + 2));
+  std::size_t hpos = 0;
+  while (hpos < hdr_block.size()) {
+    const std::size_t eol = hdr_block.find("\r\n", hpos);
+    const std::string_view hline =
+        (eol == std::string_view::npos) ? hdr_block.substr(hpos) : hdr_block.substr(hpos, eol - hpos);
+    if (iequals_prefix(hline, "host:")) {
+      req.host = trim_lower(hline.substr(5));
+    } else if (iequals_prefix(hline, "origin:")) {
+      req.origin = trim_lower(hline.substr(7));
+    } else if (iequals_prefix(hline, "content-type:")) {
+      req.content_type = trim_lower(hline.substr(13));
+    } else if (iequals_prefix(hline, "x-quicktrade-client:")) {
+      req.client_header = trim_lower(hline.substr(20));
+    }
+    if (eol == std::string_view::npos) break;
+    hpos = eol + 2;
+  }
+
   const std::size_t body_start = hdr_end + 4;
   if (body_start < raw.size()) {
     req.body = std::string(raw.substr(body_start));
   }
   return req;
+}
+
+std::optional<HttpReply> validate_loopback_security(const HttpRequest& req,
+                                                    std::string_view bind_addr) {
+  const bool loopback_bound =
+      (bind_addr == "127.0.0.1" || bind_addr == "localhost" || bind_addr == "::1");
+  if (loopback_bound && !is_loopback_host(req.host)) {
+    return HttpReply::error(403, "forbidden Host header (loopback-only)");
+  }
+  if (!req.origin.empty() && !is_loopback_origin(req.origin)) {
+    return HttpReply::error(403, "cross-origin request blocked");
+  }
+  if (req.method == "POST") {
+    // Reject CORS-safelisted simple form/text content-types to prevent cross-origin CSRF.
+    const bool simple_ct =
+        req.content_type.rfind("text/plain", 0) == 0 ||
+        req.content_type.rfind("application/x-www-form-urlencoded", 0) == 0 ||
+        req.content_type.rfind("multipart/form-data", 0) == 0;
+    if (simple_ct) {
+      return HttpReply::error(403, "POST requires application/json Content-Type");
+    }
+    if (!req.origin.empty()) {
+      const bool json_ct = req.content_type.rfind("application/json", 0) == 0;
+      if (!json_ct && req.client_header.empty()) {
+        return HttpReply::error(403, "browser POST requires application/json or X-QuickTrade-Client");
+      }
+    }
+  }
+  return std::nullopt;
 }
 
 std::string serialize_http_reply(const HttpReply& reply) {
@@ -255,12 +373,17 @@ std::optional<HttpReply> serve_static_asset(const std::filesystem::path& web_roo
     return std::nullopt;
   }
 
-  const auto candidate = std::filesystem::weakly_canonical(root_canon / rel_path, ec);
+  const auto raw_target = root_canon / rel_path;
+  if (std::filesystem::is_symlink(raw_target, ec) && !ec) {
+    return HttpReply::error(403, "symlink assets forbidden");
+  }
+
+  const auto candidate = std::filesystem::weakly_canonical(raw_target, ec);
   if (ec) {
     return HttpReply::error(403, "invalid asset path");
   }
 
-  // Strictly enforce containment inside root_canon (also blocks symlink escapes).
+  // Strictly enforce containment inside root_canon (also blocks parent directory symlink escapes).
   auto root_it = root_canon.begin();
   auto cand_it = candidate.begin();
   for (; root_it != root_canon.end(); ++root_it, ++cand_it) {
@@ -272,6 +395,12 @@ std::optional<HttpReply> serve_static_asset(const std::filesystem::path& web_roo
     return HttpReply::error(403, "directory listing forbidden");
   }
 
+  // Re-validate extension AFTER canonicalization so symlinks cannot change target type.
+  const auto canon_mime = mime_type_for_extension(candidate.extension().string());
+  if (!canon_mime.has_value()) {
+    return HttpReply::error(403, "disallowed static asset type");
+  }
+
   if (!std::filesystem::exists(candidate, ec) || ec) {
     return std::nullopt;
   }
@@ -281,7 +410,7 @@ std::optional<HttpReply> serve_static_asset(const std::filesystem::path& web_roo
 
   const auto sz = std::filesystem::file_size(candidate, ec);
   if (ec || sz > kMaxStaticAssetBytes) {
-    return HttpReply::error(403, "asset exceeds size limit");
+    return HttpReply::error(413, "asset exceeds size limit");
   }
 
   std::ifstream in(candidate, std::ios::binary);
@@ -292,7 +421,7 @@ std::optional<HttpReply> serve_static_asset(const std::filesystem::path& web_roo
   if (sz > 0 && !in.read(body.data(), static_cast<std::streamsize>(sz))) {
     return HttpReply::error(500, "failed to read static asset");
   }
-  return HttpReply::asset(200, *mime, std::move(body));
+  return HttpReply::asset(200, *canon_mime, std::move(body));
 }
 
 LocalHttpServer::LocalHttpServer(std::string bind_addr, std::uint16_t port, Handler handler)
@@ -423,31 +552,60 @@ void LocalHttpServer::handle_client_(std::intptr_t client_fd) {
   char buf[4096];
   std::size_t hdr_end = std::string::npos;
   std::size_t expected_total = 0;
+  bool payload_too_large = false;
+  bool bad_content_length = false;
+  bool read_timed_out = false;
 
-  int waited_ms = 0;
-  while (raw.size() < kMaxRequestBytes && !stop_.load(std::memory_order_acquire)) {
+  const auto read_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  while (!stop_.load(std::memory_order_acquire)) {
+    if (std::chrono::steady_clock::now() >= read_deadline) {
+      read_timed_out = true;
+      break;
+    }
     if (!wait_readable(cfd, 100)) {
-      waited_ms += 100;
-      if (waited_ms >= 1500) break;
       continue;
     }
-    waited_ms = 0;
     const int n = static_cast<int>(::recv(cfd, buf, sizeof(buf), 0));
     if (n <= 0) break;
+    if (raw.size() + static_cast<std::size_t>(n) > kMaxRequestBytes) {
+      payload_too_large = true;
+      break;
+    }
     raw.append(buf, static_cast<std::size_t>(n));
     if (hdr_end == std::string::npos) {
       hdr_end = raw.find("\r\n\r\n");
       if (hdr_end != std::string::npos) {
-        const std::size_t cl = extract_content_length(std::string_view(raw.data(), hdr_end));
-        expected_total = hdr_end + 4 + cl;
+        bool overflow = false;
+        const auto cl = extract_content_length(std::string_view(raw.data(), hdr_end), overflow);
+        if (!cl.has_value()) {
+          bad_content_length = true;
+          break;
+        }
+        if (overflow || *cl > kMaxRequestBytes || hdr_end + 4 + *cl > kMaxRequestBytes) {
+          payload_too_large = true;
+          break;
+        }
+        expected_total = hdr_end + 4 + *cl;
       }
     }
     if (hdr_end != std::string::npos && raw.size() >= expected_total) break;
   }
 
   HttpReply reply;
-  if (auto req = parse_http_request(raw)) {
-    if (req->method == "OPTIONS") {
+  if (payload_too_large) {
+    reply = HttpReply::error(413, "request payload exceeds 256 KiB limit");
+  } else if (bad_content_length) {
+    reply = HttpReply::error(400, "invalid Content-Length header");
+  } else if (read_timed_out) {
+    reply = HttpReply::error(408, "request read timeout");
+  } else if (stop_.load(std::memory_order_acquire)) {
+    reply = HttpReply::error(503, "server shutting down");
+  } else if (hdr_end == std::string::npos || raw.size() < expected_total) {
+    reply = HttpReply::error(400, "incomplete HTTP request");
+  } else if (auto req = parse_http_request(std::string_view(raw.data(), expected_total))) {
+    if (auto sec_err = validate_loopback_security(*req, bind_addr_)) {
+      reply = std::move(*sec_err);
+    } else if (req->method == "OPTIONS") {
       reply = {204, "text/plain", ""};
     } else if (handler_) {
       try {
@@ -464,7 +622,10 @@ void LocalHttpServer::handle_client_(std::intptr_t client_fd) {
 
   const std::string wire = serialize_http_reply(reply);
   std::size_t sent = 0;
-  while (sent < wire.size()) {
+  const auto send_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (sent < wire.size() && !stop_.load(std::memory_order_acquire)) {
+    if (std::chrono::steady_clock::now() >= send_deadline) break;
+    if (!wait_writable(cfd, 100)) continue;
 #ifdef MSG_NOSIGNAL
     constexpr int kFlags = MSG_NOSIGNAL;
 #else

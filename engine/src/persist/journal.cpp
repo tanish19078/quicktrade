@@ -40,8 +40,8 @@ struct StatementResetGuard {
 
 }  // namespace
 
-Journal::Journal(const std::string& path) {
-  if (!path.empty() && path != ":memory:") {
+Journal::Journal(const std::string& path, bool read_only) : read_only_(read_only) {
+  if (!read_only_ && !path.empty() && path != ":memory:") {
     const auto parent = std::filesystem::path(path).parent_path();
     if (!parent.empty()) {
       std::error_code ec;
@@ -49,35 +49,57 @@ Journal::Journal(const std::string& path) {
     }
   }
 
-  db_ = std::make_unique<SQLite::Database>(
-      path, SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
-  db_->exec(kSchemaSql);
+  const int flags =
+      read_only_ ? SQLite::OPEN_READONLY : (SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+  db_ = std::make_unique<SQLite::Database>(path, flags);
+  db_->setBusyTimeout(5000);
 
-  const int v = db_->execAndGet("PRAGMA user_version").getInt();
-  if (v == 0) {
-    db_->exec("PRAGMA user_version = " + std::to_string(kSchemaVersion));
-  } else if (v != kSchemaVersion) {
-    throw std::runtime_error("journal schema version mismatch (expected " +
-                             std::to_string(kSchemaVersion) + ", got " +
-                             std::to_string(v) + ")");
+  if (read_only_) {
+    db_->exec("PRAGMA query_only = ON;");
+    const int v = db_->execAndGet("PRAGMA user_version").getInt();
+    if (v != 0 && v != kSchemaVersion) {
+      throw std::runtime_error("journal schema version mismatch (expected " +
+                               std::to_string(kSchemaVersion) + ", got " +
+                               std::to_string(v) + ")");
+    }
+  } else {
+    db_->exec(kSchemaSql);
+    const int v = db_->execAndGet("PRAGMA user_version").getInt();
+    if (v == 0) {
+      db_->exec("PRAGMA user_version = " + std::to_string(kSchemaVersion));
+    } else if (v != kSchemaVersion) {
+      throw std::runtime_error("journal schema version mismatch (expected " +
+                               std::to_string(kSchemaVersion) + ", got " +
+                               std::to_string(v) + ")");
+    }
   }
 
-  stmt_event_ = std::make_unique<SQLite::Statement>(
-      *db_, "INSERT INTO journal_events(at_ns, kind, payload) VALUES (?,?,?)");
-  stmt_intent_ = std::make_unique<SQLite::Statement>(
-      *db_,
-      "INSERT OR REPLACE INTO intents"
-      " (intent_uuid, order_group_id, intent_ids_json, status, created_at_ns, resolved_at_ns)"
-      " VALUES (?,?,?,?,?,?)");
-  stmt_update_intent_ = std::make_unique<SQLite::Statement>(
-      *db_,
-      "UPDATE intents SET status = ?, resolved_at_ns = ? WHERE intent_uuid = ?");
-  stmt_snapshot_ = std::make_unique<SQLite::Statement>(
-      *db_,
-      "INSERT OR REPLACE INTO account_snapshots"
-      " (at_ns, balance_micro, unrealized_pnl_micro, isolated_margin_micro,"
-      "  equity_micro, high_water_mark_micro, reason)"
-      " VALUES (?,?,?,?,?,?,?)");
+  if (!read_only_) {
+    stmt_event_ = std::make_unique<SQLite::Statement>(
+        *db_, "INSERT INTO journal_events(at_ns, kind, payload) VALUES (?,?,?)");
+    stmt_intent_ = std::make_unique<SQLite::Statement>(
+        *db_,
+        "INSERT OR REPLACE INTO intents"
+        " (intent_uuid, order_group_id, intent_ids_json, status, created_at_ns, resolved_at_ns)"
+        " VALUES (?,?,?,?,?,?)");
+    stmt_update_intent_ = std::make_unique<SQLite::Statement>(
+        *db_,
+        "UPDATE intents SET status = ?, resolved_at_ns = ? WHERE intent_uuid = ?");
+    stmt_snapshot_ = std::make_unique<SQLite::Statement>(
+        *db_,
+        "INSERT OR REPLACE INTO account_snapshots"
+        " (at_ns, balance_micro, unrealized_pnl_micro, isolated_margin_micro,"
+        "  equity_micro, high_water_mark_micro, reason)"
+        " VALUES (?,?,?,?,?,?,?)");
+    stmt_put_strategy_state_ = std::make_unique<SQLite::Statement>(
+        *db_,
+        "INSERT OR REPLACE INTO strategy_state(strategy_name, blob, updated_at_ns)"
+        " VALUES (?,?,?)");
+    stmt_begin_ = std::make_unique<SQLite::Statement>(*db_, "BEGIN IMMEDIATE");
+    stmt_commit_ = std::make_unique<SQLite::Statement>(*db_, "COMMIT");
+    stmt_rollback_ = std::make_unique<SQLite::Statement>(*db_, "ROLLBACK");
+  }
+
   stmt_unresolved_intents_ = std::make_unique<SQLite::Statement>(
       *db_,
       "SELECT intent_uuid, order_group_id, intent_ids_json, status,"
@@ -97,17 +119,10 @@ Journal::Journal(const std::string& path) {
       *db_,
       "SELECT at_ns, payload FROM journal_events"
       " WHERE kind = 'trade_outcome' ORDER BY id ASC");
-  stmt_put_strategy_state_ = std::make_unique<SQLite::Statement>(
-      *db_,
-      "INSERT OR REPLACE INTO strategy_state(strategy_name, blob, updated_at_ns)"
-      " VALUES (?,?,?)");
   stmt_get_strategy_state_ = std::make_unique<SQLite::Statement>(
       *db_, "SELECT blob FROM strategy_state WHERE strategy_name = ?");
   stmt_has_strategy_state_ = std::make_unique<SQLite::Statement>(
       *db_, "SELECT length(blob) FROM strategy_state WHERE strategy_name = ?");
-  stmt_begin_ = std::make_unique<SQLite::Statement>(*db_, "BEGIN IMMEDIATE");
-  stmt_commit_ = std::make_unique<SQLite::Statement>(*db_, "COMMIT");
-  stmt_rollback_ = std::make_unique<SQLite::Statement>(*db_, "ROLLBACK");
 }
 
 Journal::~Journal() {
@@ -120,12 +135,14 @@ Journal::~Journal() {
 }
 
 void Journal::begin_batch() {
+  if (read_only_) throw std::logic_error("journal opened read-only");
   if (in_batch_) return;
   exec_reset(*stmt_begin_);
   in_batch_ = true;
 }
 
 void Journal::commit_batch() {
+  if (read_only_) throw std::logic_error("journal opened read-only");
   if (!in_batch_) return;
   in_batch_ = false;
   exec_reset(*stmt_commit_);
@@ -134,6 +151,7 @@ void Journal::commit_batch() {
 void Journal::write_event(core::Nanos at_ns,
                           std::string_view kind,
                           std::string_view json_payload) {
+  if (read_only_) throw std::logic_error("journal opened read-only");
   // Reuse member scratch strings so bindNoCopy binds TEXT (not BLOB) with zero per-call allocs.
   scratch_kind_.assign(kind);
   scratch_payload_.assign(json_payload);
@@ -144,6 +162,7 @@ void Journal::write_event(core::Nanos at_ns,
 }
 
 void Journal::write_intent(const IntentRecord& r) {
+  if (read_only_) throw std::logic_error("journal opened read-only");
   stmt_intent_->bindNoCopy(1, r.intent_uuid);
   stmt_intent_->bindNoCopy(2, r.order_group_id);
   stmt_intent_->bindNoCopy(3, r.intent_ids_json);
@@ -160,6 +179,7 @@ void Journal::write_intent(const IntentRecord& r) {
 void Journal::update_intent_status(const std::string& intent_uuid,
                                    const std::string& status,
                                    core::Nanos resolved_at_ns) {
+  if (read_only_) throw std::logic_error("journal opened read-only");
   stmt_update_intent_->bindNoCopy(1, status);
   stmt_update_intent_->bind(2, static_cast<std::int64_t>(resolved_at_ns));
   stmt_update_intent_->bindNoCopy(3, intent_uuid);
@@ -169,6 +189,7 @@ void Journal::update_intent_status(const std::string& intent_uuid,
 void Journal::write_issued_command(core::Nanos at_ns,
                                    const std::string& cmd_payload,
                                    const IntentRecord& rec) {
+  if (read_only_) throw std::logic_error("journal opened read-only");
   if (in_batch_) {
     stmt_event_->bind(1, static_cast<std::int64_t>(at_ns));
     stmt_event_->bindNoCopy(2, "order_command");
@@ -195,6 +216,7 @@ void Journal::write_execution_outcome(core::Nanos at_ns,
                                       const std::string& report_payload,
                                       const std::string& command_uuid,
                                       bool mark_sent) {
+  if (read_only_) throw std::logic_error("journal opened read-only");
   static const std::string kSent = "sent";
   if (!mark_sent) {
     stmt_event_->bind(1, static_cast<std::int64_t>(at_ns));
@@ -241,6 +263,7 @@ std::vector<Journal::IntentRecord> Journal::unresolved_intents() {
 }
 
 void Journal::write_snapshot(const AccountSnapshot& s) {
+  if (read_only_) throw std::logic_error("journal opened read-only");
   stmt_snapshot_->bind(1, static_cast<std::int64_t>(s.at_ns));
   stmt_snapshot_->bind(2, static_cast<std::int64_t>(s.balance));
   stmt_snapshot_->bind(3, static_cast<std::int64_t>(s.unrealized_pnl));
@@ -370,6 +393,7 @@ void Journal::replay_since(core::Nanos since_ns,
 void Journal::put_strategy_state(const std::string& name,
                                  const std::vector<std::uint8_t>& blob,
                                  core::Nanos at_ns) {
+  if (read_only_) throw std::logic_error("journal opened read-only");
   static constexpr std::uint8_t kEmptyBlobSentinel = 0;
   const void* ptr = blob.empty() ? static_cast<const void*>(&kEmptyBlobSentinel)
                                  : static_cast<const void*>(blob.data());

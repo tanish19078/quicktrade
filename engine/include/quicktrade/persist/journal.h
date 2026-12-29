@@ -21,7 +21,7 @@ namespace quicktrade::persist {
 // transaction batching for minimal hot-path overhead.
 class Journal {
  public:
-  explicit Journal(const std::string& path);
+  explicit Journal(const std::string& path, bool read_only = false);
   ~Journal();
 
   Journal(const Journal&) = delete;
@@ -143,6 +143,7 @@ class Journal {
   std::unique_ptr<SQLite::Statement> stmt_rollback_;
   std::string scratch_kind_;
   std::string scratch_payload_;
+  bool read_only_{false};
   bool in_batch_{false};
 };
 

@@ -152,6 +152,7 @@ class SessionController {
   std::atomic<bool> running_{false};
   std::atomic<bool> stop_req_{false};
   std::atomic<bool> kill_req_{false};
+  mutable std::atomic<int> compute_in_flight_{0};
 
   nlohmann::json build_status_json_locked_(bool is_running) const;
 

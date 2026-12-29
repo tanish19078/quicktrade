@@ -55,10 +55,59 @@ double micro_to_usd(core::Money m) noexcept {
   return static_cast<double>(m) / static_cast<double>(core::kMicroPerUnit);
 }
 
+constexpr std::size_t kMaxSessionAssets = 16;
+constexpr int kMaxConcurrentCompute = 2;
+
+bool is_safe_asset_symbol(std::string_view sym) {
+  if (sym.empty() || sym.size() > 24) return false;
+  for (char c : sym) {
+    const unsigned char uc = static_cast<unsigned char>(c);
+    if (!std::isalnum(uc) && c != ':' && c != '_' && c != '-') return false;
+  }
+  return true;
+}
+
+std::optional<std::string_view> query_param(std::string_view query, std::string_view key) {
+  std::size_t pos = 0;
+  while (pos <= query.size()) {
+    const std::size_t amp = query.find('&', pos);
+    const std::string_view pair =
+        (amp == std::string_view::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
+    const std::size_t eq = pair.find('=');
+    if (eq != std::string_view::npos && pair.substr(0, eq) == key) {
+      return pair.substr(eq + 1);
+    }
+    if (amp == std::string_view::npos) break;
+    pos = amp + 1;
+  }
+  return std::nullopt;
+}
+
+struct ComputeSlotGuard {
+  std::atomic<int>& counter;
+  bool acquired{false};
+  ComputeSlotGuard(std::atomic<int>& c, int max_slots) noexcept : counter(c) {
+    int cur = counter.load(std::memory_order_acquire);
+    while (cur < max_slots) {
+      if (counter.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel)) {
+        acquired = true;
+        break;
+      }
+    }
+  }
+  ~ComputeSlotGuard() {
+    if (acquired) counter.fetch_sub(1, std::memory_order_release);
+  }
+  ComputeSlotGuard(const ComputeSlotGuard&) = delete;
+  ComputeSlotGuard& operator=(const ComputeSlotGuard&) = delete;
+};
+
 std::vector<std::string> resolve_assets(const StartSessionRequest& req) {
   std::vector<std::string> out;
   auto append_csv = [&](std::string_view csv) {
     for (auto& sym : app::SimRunner::parse_asset_list(csv)) {
+      if (out.size() >= kMaxSessionAssets) break;
+      if (!is_safe_asset_symbol(sym)) continue;
       if (std::find(out.begin(), out.end(), sym) == out.end()) {
         out.push_back(std::move(sym));
       }
@@ -186,7 +235,8 @@ core::Result<bool> SessionController::start_session(const StartSessionRequest& r
 
   const auto coins = resolve_assets(req);
   const std::string coins_csv = join_csv(coins);
-  const int n_ticks = std::clamp(req.ticks, 100, 100000);
+  const int max_per_asset = std::max(100, 200'000 / static_cast<int>(coins.size()));
+  const int n_ticks = std::clamp(req.ticks, 100, std::min(100'000, max_per_asset));
 
   {
     std::lock_guard<std::mutex> sl(state_mu_);
@@ -246,8 +296,10 @@ void SessionController::kill_and_flatten(std::string reason) {
 
 void SessionController::run_sim_loop_(StartSessionRequest req, std::string params_path) {
   const auto coins = resolve_assets(req);
-  const int n_ticks = std::clamp(req.ticks, 100, 100000);
-  const int batch_sz = std::clamp(req.ticks_per_step, 1, 2000) * static_cast<int>(coins.size());
+  const int max_per_asset = std::max(100, 200'000 / static_cast<int>(coins.size()));
+  const int n_ticks = std::clamp(req.ticks, 100, std::min(100'000, max_per_asset));
+  const int batch_sz =
+      std::clamp(req.ticks_per_step, 1, 2000) * static_cast<int>(coins.size());
   const int delay_ms = std::clamp(req.step_delay_ms, 0, 1000);
   auto ticks = app::SimRunner::make_multi_asset_ticks(n_ticks, req.seed, coins);
 
@@ -815,7 +867,7 @@ nlohmann::json SessionController::journal_json(std::size_t limit) const {
   try {
     core::SystemClock wall;
     const core::Nanos now_ns = wall.now_ns();
-    persist::Journal journal(path);
+    persist::Journal journal(path, /*read_only=*/true);
     const auto rec = journal.reconstruct_state(now_ns);
     risk::TrailingStopTracker trail;
     if (auto blob = journal.get_strategy_state("trailing_stops"); blob.has_value()) {
@@ -875,25 +927,45 @@ nlohmann::json SessionController::run_backtest(const nlohmann::json& params) con
   using Clock = std::chrono::steady_clock;
   const auto t0 = Clock::now();
 
-  const std::string strategy_req = params.value("strategy", std::string("all"));
-  const int ticks_n = std::clamp(params.value("ticks", 2000), 400, 20000);
-  const int wf_folds = std::clamp(params.value("walk_forward", 4), 1, 8);
-  const int funding_ppm =
-      std::clamp(params.value("funding_ppm", cfg_.limits.funding_rate_ppm), -500, 500);
-  const std::uint64_t seed = params.value("seed", static_cast<std::uint64_t>(7));
-
+  std::string strategy_req = "all";
+  int ticks_n = 2000;
+  int wf_folds = 4;
+  int funding_ppm = cfg_.limits.funding_rate_ppm;
+  std::uint64_t seed = 7;
   StartSessionRequest asset_helper;
-  asset_helper.asset = params.value("asset", std::string("BTC"));
-  if (params.contains("assets")) {
-    if (params["assets"].is_string()) {
-      asset_helper.asset = params["assets"].get<std::string>();
-    } else if (params["assets"].is_array()) {
-      for (const auto& item : params["assets"]) {
-        if (item.is_string()) asset_helper.assets.push_back(item.get<std::string>());
+  asset_helper.asset = "BTC";
+
+  try {
+    strategy_req = params.value("strategy", std::string("all"));
+    ticks_n = params.value("ticks", 2000);
+    wf_folds = std::clamp(params.value("walk_forward", 4), 1, 8);
+    funding_ppm = std::clamp(params.value("funding_ppm", cfg_.limits.funding_rate_ppm), -500, 500);
+    if (params.contains("seed")) {
+      if (!params["seed"].is_number_integer() && !params["seed"].is_number_unsigned()) {
+        return {{"ok", false}, {"error", "seed must be an integer"}};
+      }
+      const auto s_signed = params["seed"].get<std::int64_t>();
+      seed = s_signed > 0 ? static_cast<std::uint64_t>(s_signed) : 7ULL;
+    }
+    asset_helper.asset = params.value("asset", std::string("BTC"));
+    if (params.contains("assets")) {
+      if (params["assets"].is_string()) {
+        asset_helper.asset = params["assets"].get<std::string>();
+      } else if (params["assets"].is_array()) {
+        for (const auto& item : params["assets"]) {
+          if (item.is_string()) asset_helper.assets.push_back(item.get<std::string>());
+        }
+      } else {
+        return {{"ok", false}, {"error", "assets must be a CSV string or array of strings"}};
       }
     }
+  } catch (const std::exception& e) {
+    return {{"ok", false}, {"error", std::string("invalid backtest parameters: ") + e.what()}};
   }
+
   const auto coins = resolve_assets(asset_helper);
+  const int max_per_asset = std::max(400, 40'000 / static_cast<int>(coins.size()));
+  ticks_n = std::clamp(ticks_n, 400, std::min(20'000, max_per_asset));
 
   std::vector<std::pair<std::string, std::string>> targets;
   if (strategy_req == "all") {
@@ -912,9 +984,7 @@ nlohmann::json SessionController::run_backtest(const nlohmann::json& params) con
     targets.emplace_back(strategy_req, pp);
   }
 
-  auto ticks = (coins.size() > 1)
-                   ? app::SimRunner::make_multi_asset_ticks(ticks_n, seed, coins)
-                   : app::SimRunner::make_synthetic_ticks(ticks_n, seed);
+  auto ticks = app::SimRunner::make_multi_asset_ticks(ticks_n, seed, coins);
 
   nlohmann::json rows = nlohmann::json::array();
   for (const auto& [sname, spath] : targets) {
@@ -1076,11 +1146,11 @@ HttpReply SessionController::handle_request(const HttpRequest& req,
   }
   if (req.method == "GET" && req.path == "/api/journal") {
     std::size_t limit = 80;
-    if (const auto pos = req.query.find("limit="); pos != std::string::npos) {
+    if (const auto lv = query_param(req.query, "limit"); lv.has_value() && !lv->empty()) {
       std::size_t val = 0;
-      for (std::size_t i = pos + 6; i < req.query.size() && req.query[i] != '&'; ++i) {
-        if (!std::isdigit(static_cast<unsigned char>(req.query[i]))) break;
-        val = val * 10 + static_cast<std::size_t>(req.query[i] - '0');
+      for (char c : *lv) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) break;
+        val = val * 10 + static_cast<std::size_t>(c - '0');
         if (val >= 200) {
           val = 200;
           break;
@@ -1092,14 +1162,23 @@ HttpReply SessionController::handle_request(const HttpRequest& req,
     return HttpReply::json(res.value("ok", false) ? 200 : 500, res.dump());
   }
   if (req.method == "GET" && req.path == "/api/hl-check") {
-    const bool use_mainnet = (req.query.find("network=testnet") == std::string::npos);
+    const auto net = query_param(req.query, "network");
+    const bool use_mainnet = !(net.has_value() && *net == "testnet");
     auto res = run_hl_info_check(use_mainnet);
     return HttpReply::json(res.value("ok", false) ? 200 : 502, res.dump());
   }
   if (req.method == "POST" && req.path == "/api/bench") {
+    ComputeSlotGuard slot(compute_in_flight_, kMaxConcurrentCompute);
+    if (!slot.acquired) {
+      return HttpReply::error(429, "compute queue busy; try again shortly");
+    }
     return HttpReply::json(200, run_quick_benchmark().dump());
   }
   if (req.method == "POST" && req.path == "/api/backtest") {
+    ComputeSlotGuard slot(compute_in_flight_, kMaxConcurrentCompute);
+    if (!slot.acquired) {
+      return HttpReply::error(429, "compute queue busy; try again shortly");
+    }
     nlohmann::json params = nlohmann::json::object();
     if (!req.body.empty()) {
       try {

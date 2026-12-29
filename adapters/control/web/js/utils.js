@@ -57,8 +57,10 @@ export function fmtFundingPct(hourlyRate) {
 }
 
 export function fmtTimeUtc(tsSec) {
-  if (!tsSec) return '--:--:--';
-  const d = new Date(Number(tsSec) * 1000);
+  const n = Number(tsSec);
+  if (!Number.isFinite(n) || n <= 0) return '--:--:--';
+  const d = new Date(n * 1000);
+  if (!Number.isFinite(d.getTime())) return '--:--:--';
   return d.toISOString().slice(11, 19);
 }
 
@@ -69,13 +71,26 @@ export function clsSign(v) {
   return 'muted';
 }
 
+let coinCanonicalizer = null;
+export function setCoinCanonicalizer(fn) {
+  coinCanonicalizer = fn;
+}
+
 export function normalizeCoin(raw) {
   const s = String(raw || '').trim();
   if (!s) return 'BTC';
+  if (coinCanonicalizer) {
+    const canon = coinCanonicalizer(s);
+    if (canon) return canon;
+  }
   // Preserve HIP-3 builder prefix casing if present (e.g. "xyz:NVDA")
   const colon = s.indexOf(':');
   if (colon > 0) {
     return `${s.slice(0, colon).toLowerCase()}:${s.slice(colon + 1).toUpperCase()}`;
+  }
+  // Preserve Hyperliquid k-prefixed native symbols (kPEPE, kSHIB, kBONK, kFLOKI, etc.)
+  if (/^k[A-Za-z0-9]+$/.test(s) && s[0] === 'k') {
+    return `k${s.slice(1).toUpperCase()}`;
   }
   return s.toUpperCase();
 }

@@ -5,7 +5,7 @@ export const HL_MAINNET_INFO_URL = 'https://api.hyperliquid.xyz/info';
 export const HL_MAINNET_WS_URL = 'wss://api.hyperliquid.xyz/ws';
 
 const candleCache = new Map();  // key -> { ts, data }
-const CANDLE_TTL_MS = 45_000;
+const CANDLE_TTL_MS = 20_000;
 
 export async function hlInfo(body, timeoutMs = 12_000) {
   const ctrl = new AbortController();
@@ -38,12 +38,12 @@ const INTERVAL_MS = {
   '1w': 604_800_000,
 };
 
-export async function fetchCandles(coin, interval = '15m', bars = 180) {
+export async function fetchCandles(coin, interval = '15m', bars = 180, forceRefresh = false) {
   const iv = INTERVAL_MS[interval] ? interval : '15m';
   const key = `${coin}|${iv}`;
   const cached = candleCache.get(key);
-  if (cached && (Date.now() - cached.ts) < CANDLE_TTL_MS) {
-    return cached.data;
+  if (!forceRefresh && cached && (Date.now() - cached.ts) < CANDLE_TTL_MS) {
+    return cached.data.map((c) => ({ ...c }));
   }
   const endTime = Date.now();
   const startTime = endTime - INTERVAL_MS[iv] * bars;
@@ -52,23 +52,25 @@ export async function fetchCandles(coin, interval = '15m', bars = 180) {
     req: { coin, interval: iv, startTime, endTime },
   });
   const data = Array.isArray(raw)
-    ? raw.map((c) => ({
-        t: Number(c.t),
-        T: Number(c.T),
-        o: Number(c.o),
-        h: Number(c.h),
-        l: Number(c.l),
-        c: Number(c.c),
-        v: Number(c.v),
-        n: Number(c.n || 0),
-      }))
+    ? raw
+        .map((c) => ({
+          t: Number(c.t),
+          T: Number(c.T),
+          o: Number(c.o),
+          h: Number(c.h),
+          l: Number(c.l),
+          c: Number(c.c),
+          v: Number(c.v),
+          n: Number(c.n || 0),
+        }))
+        .filter((c) => Number.isFinite(c.t) && Number.isFinite(c.o) && Number.isFinite(c.h) && Number.isFinite(c.l) && Number.isFinite(c.c))
     : [];
   candleCache.set(key, { ts: Date.now(), data });
   if (candleCache.size > 60) {
     const oldest = candleCache.keys().next().value;
     candleCache.delete(oldest);
   }
-  return data;
+  return data.map((c) => ({ ...c }));
 }
 
 export async function fetchFundingHistory(coin, hours = 168) {
@@ -201,9 +203,13 @@ class HlMainnetWs {
 
   _dispatch(channel, data) {
     if (channel === 'allMids') {
+      const invoked = new Set();
       for (const entry of this.subs.values()) {
         if (entry.payload?.type !== 'allMids') continue;
+        if (data?.dex && entry.payload?.dex && entry.payload.dex !== data.dex) continue;
         for (const fn of entry.listeners) {
+          if (invoked.has(fn)) continue;
+          invoked.add(fn);
           try { fn(data); } catch (_) {}
         }
       }

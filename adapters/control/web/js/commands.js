@@ -132,8 +132,8 @@ export function executeCommand(raw, hooks = {}) {
         extra.walk_forward = Math.max(1, Math.min(8, parseInt(tokens[++i], 10) || 4));
       } else if (/^\d+$/.test(tk)) {
         extra.ticks = Math.max(400, Math.min(20000, parseInt(tk, 10)));
-      } else if (['ALL', 'ADAPTIVE', 'MOMENTUM', 'DONCHIAN', 'RANGE_MR', 'MA_CROSS'].includes(tk)) {
-        extra.strategy = tk.toLowerCase();
+      } else if (['ALL', 'ADAPTIVE', 'MOMENTUM', 'DONCHIAN', 'DONCHIAN_BREAKOUT', 'RANGE_MR', 'MA_CROSS'].includes(tk)) {
+        extra.strategy = (tk === 'DONCHIAN') ? 'donchian_breakout' : tk.toLowerCase();
       } else if (tk.includes(',')) {
         extra.assets = tk;
       }
@@ -159,12 +159,13 @@ export function executeCommand(raw, hooks = {}) {
   const maybeFn = tokens[1] ? tokens[1].toUpperCase() : null;
   const maybeIv = tokens[2] ? INTERVAL_MAP[tokens[2].toUpperCase()] : null;
 
-  state.setPanelSecurity(active.id, coin);
   if (maybeFn && FN_SET.has(maybeFn)) {
     const extra = (maybeFn === 'GP' && maybeIv) ? { interval: maybeIv } : null;
-    state.setPanelFunction(active.id, maybeFn, extra);
+    state.setPanelSecurityAndFunction(active.id, coin, maybeFn, extra);
   } else if (maybeFn && INTERVAL_MAP[maybeFn]) {
-    state.setPanelFunction(active.id, 'GP', { interval: INTERVAL_MAP[maybeFn] });
+    state.setPanelSecurityAndFunction(active.id, coin, 'GP', { interval: INTERVAL_MAP[maybeFn] });
+  } else {
+    state.setPanelSecurity(active.id, coin);
   }
   return true;
 }

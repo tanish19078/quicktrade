@@ -440,4 +440,66 @@ TEST(ControlStaticAssetTest, ServesRealTerminalWebBundleOverLoopbackTcp) {
   EXPECT_NE(trav.find("HTTP/1.1 403 Forbidden"), std::string::npos);
 }
 
+TEST(ControlHttpTest, EnforcesLoopbackHostAndAntiCsrfOriginChecks) {
+  // Valid loopback request passes.
+  auto good = parse_http_request(
+      "POST /api/kill HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://127.0.0.1:8080\r\n"
+      "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+  ASSERT_TRUE(good.has_value());
+  EXPECT_FALSE(validate_loopback_security(*good, "127.0.0.1").has_value());
+
+  // DNS rebinding Host rejected with 403.
+  auto rebind = parse_http_request("GET /api/journal HTTP/1.1\r\nHost: evil.example.com\r\n\r\n");
+  ASSERT_TRUE(rebind.has_value());
+  auto rebind_err = validate_loopback_security(*rebind, "127.0.0.1");
+  ASSERT_TRUE(rebind_err.has_value());
+  EXPECT_EQ(rebind_err->status, 403);
+
+  // Cross-origin CSRF simple POST (text/plain or foreign Origin) rejected with 403.
+  auto csrf = parse_http_request(
+      "POST /api/kill HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: https://evil.com\r\n"
+      "Content-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}");
+  ASSERT_TRUE(csrf.has_value());
+  auto csrf_err = validate_loopback_security(*csrf, "127.0.0.1");
+  ASSERT_TRUE(csrf_err.has_value());
+  EXPECT_EQ(csrf_err->status, 403);
+
+  // Prefix spoofing Origin (http://localhost.evil.com) rejected with 403.
+  auto spoof = parse_http_request(
+      "POST /api/start HTTP/1.1\r\nHost: localhost:8080\r\nOrigin: http://localhost.evil.com\r\n"
+      "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+  ASSERT_TRUE(spoof.has_value());
+  auto spoof_err = validate_loopback_security(*spoof, "127.0.0.1");
+  ASSERT_TRUE(spoof_err.has_value());
+  EXPECT_EQ(spoof_err->status, 403);
+
+  // CORS-safelisted text/plain POST without Origin also rejected.
+  auto simple_post = parse_http_request(
+      "POST /api/start HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Type: text/plain\r\n\r\n{}");
+  ASSERT_TRUE(simple_post.has_value());
+  auto ct_err = validate_loopback_security(*simple_post, "127.0.0.1");
+  ASSERT_TRUE(ct_err.has_value());
+  EXPECT_EQ(ct_err->status, 403);
+}
+
+TEST(ControlApiTest, SanitizesBacktestInputsAndHandlesTypeErrorsAs400) {
+  SessionController ctrl(make_test_config(), /*allow_mainnet=*/false);
+
+  // Type error returns HTTP 400 (not 500).
+  const auto bad_type = ctrl.handle_request(
+      {"POST", "/api/backtest", "", R"({"ticks":"not-a-number","walk_forward":2})"},
+      kDashboardHtml);
+  EXPECT_EQ(bad_type.status, 400);
+
+  // Malicious/HTML asset tags are sanitized out and single non-BTC asset runs cleanly.
+  const auto sol_bt = ctrl.handle_request(
+      {"POST", "/api/backtest", "",
+       R"({"strategy":"adaptive","assets":"SOL,<img src=x onerror=alert(1)>","ticks":500,"walk_forward":2})"},
+      kDashboardHtml);
+  ASSERT_EQ(sol_bt.status, 200);
+  const auto j = nlohmann::json::parse(sol_bt.body);
+  ASSERT_EQ(j["assets"].size(), 1u);
+  EXPECT_EQ(j["assets"][0].get<std::string>(), "SOL");
+}
+
 }  // namespace

@@ -2,6 +2,7 @@
 
 import { hlInfo, hlWs } from './feed.js';
 import { state } from './state.js';
+import { setCoinCanonicalizer } from './utils.js';
 
 const CMDTY_SYMS = new Set(['GOLD', 'XAU', 'SILVER', 'XAG', 'CL', 'WTI', 'BRENT', 'OIL', 'NG', 'NATGAS', 'COPPER', 'HG', 'PLATINUM', 'PAXG', 'XAUT']);
 const INDEX_SYMS = new Set(['SPX', 'SP500', 'SPY', 'NDX', 'NQ', 'QQQ', 'DJI', 'RUT', 'IWM', 'VIX', 'FTSE', 'DAX', 'NIKKEI', 'HSI', 'XYZ100', 'US500', 'USTECH', 'MAG7', 'SEMIS']);
@@ -26,15 +27,18 @@ function classifySector(coin, dex) {
 class MainnetMarkets {
   constructor() {
     this.byCoin = new Map();
+    this.byUpper = new Map();
     this.list = [];
     this.dexCount = 1;
     this.subscribedDexes = new Set();
+    this._allMidsHandler = (data) => this._onAllMids(data);
     this.ready = false;
     this.lastUpdated = 0;
     this.listeners = new Set();
     this._refreshTimer = null;
     this._tapeCallback = null;
     this._lastTapeAt = 0;
+    setCoinCanonicalizer((raw) => this.canonicalCoin(raw));
   }
 
   onChange(fn) {
@@ -52,7 +56,7 @@ class MainnetMarkets {
     this._tapeCallback = onTapeUpdate || null;
     await this.refreshUniverse();
     hlWs.start();
-    hlWs.subscribe({ type: 'allMids' }, (data) => this._onAllMids(data));
+    hlWs.subscribe({ type: 'allMids' }, this._allMidsHandler);
     if (!this._refreshTimer) {
       this._refreshTimer = setInterval(() => {
         if (!document.hidden) this.refreshUniverse();
@@ -86,7 +90,7 @@ class MainnetMarkets {
               this._ingestMetaCtx(res, dex);
               if (!this.subscribedDexes.has(dex)) {
                 this.subscribedDexes.add(dex);
-                hlWs.subscribe({ type: 'allMids', dex }, (data) => this._onAllMids(data));
+                hlWs.subscribe({ type: 'allMids', dex }, this._allMidsHandler);
               }
             } catch (_) {
               // Individual builder DEX unavailable; ignore cleanly
@@ -128,6 +132,7 @@ class MainnetMarkets {
       const chgPct = (prevDayPx > 0 && midPx > 0) ? ((midPx - prevDayPx) / prevDayPx) * 100 : 0;
 
       const prev = this.byCoin.get(coin);
+      this.byUpper.set(coin.toUpperCase(), coin);
       this.byCoin.set(coin, {
         coin,
         displayName: coin.includes(':') ? coin.split(':')[1] : coin,
@@ -178,7 +183,7 @@ class MainnetMarkets {
     let changed = false;
     for (const a of state.alerts) {
       if (a.triggered) continue;
-      const m = this.byCoin.get(a.coin);
+      const m = this.get(a.coin);
       if (!m || !(m.midPx > 0)) continue;
       const hit = (a.op === '>=') ? (m.midPx >= a.price) : (m.midPx <= a.price);
       if (hit) {
@@ -204,8 +209,19 @@ class MainnetMarkets {
     this._tapeCallback(top);
   }
 
+  canonicalCoin(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return null;
+    if (this.byCoin.has(s)) return s;
+    return this.byUpper.get(s.toUpperCase()) || null;
+  }
+
   get(coin) {
-    return this.byCoin.get(coin) || this.byCoin.get(String(coin || '').toUpperCase()) || null;
+    if (!coin) return null;
+    const direct = this.byCoin.get(coin);
+    if (direct) return direct;
+    const canon = this.byUpper.get(String(coin).toUpperCase());
+    return canon ? this.byCoin.get(canon) || null : null;
   }
 
   getPrice(coin) {

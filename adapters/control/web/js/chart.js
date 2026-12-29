@@ -41,12 +41,12 @@ function calcRSI(closes, period = 14) {
   }
   let avgG = gain / period;
   let avgL = loss / period;
-  out[period] = avgL === 0 ? 100 : 100 - 100 / (1 + avgG / avgL);
+  out[period] = (avgG === 0 && avgL === 0) ? 50 : (avgL === 0 ? 100 : 100 - 100 / (1 + avgG / avgL));
   for (let i = period + 1; i < closes.length; i++) {
     const diff = closes[i] - closes[i - 1];
     avgG = (avgG * (period - 1) + (diff > 0 ? diff : 0)) / period;
     avgL = (avgL * (period - 1) + (diff < 0 ? -diff : 0)) / period;
-    out[i] = avgL === 0 ? 100 : 100 - 100 / (1 + avgG / avgL);
+    out[i] = (avgG === 0 && avgL === 0) ? 50 : (avgL === 0 ? 100 : 100 - 100 / (1 + avgG / avgL));
   }
   return out;
 }
@@ -88,7 +88,10 @@ export class CandleChart {
   }
 
   setData(candles) {
-    this.candles = candles || [];
+    this.candles = Array.isArray(candles) ? candles.map((c) => ({ ...c })) : [];
+    if (this.hoverIdx >= this.candles.length) {
+      this.hoverIdx = -1;
+    }
     this.draw();
   }
 
@@ -319,18 +322,19 @@ export class CandleChart {
     // Time X-axis labels
     ctx.fillStyle = '#788296';
     ctx.font = '10px monospace';
-    const xTicks = Math.min(6, Math.floor(plotW / 85));
+    const xTicks = Math.min(data.length, 6, Math.max(1, Math.floor(plotW / 85)));
     for (let k = 0; k < xTicks; k++) {
-      const idx = Math.floor((k / Math.max(1, xTicks - 1)) * (data.length - 1));
+      const idx = xTicks === 1 ? 0 : Math.floor((k / (xTicks - 1)) * (data.length - 1));
       const d = new Date(data[idx].t);
+      if (!Number.isFinite(d.getTime())) continue;
       const label = `${String(d.getUTCMonth() + 1).padStart(2, '0')}/${String(d.getUTCDate()).padStart(2, '0')} ${d.toISOString().slice(11, 16)}`;
       ctx.fillText(label, Math.max(padL, xOf(idx) - 28), H - 4);
     }
 
     // Crosshair + OHLCV HUD
-    const focusIdx = this.hoverIdx >= 0 ? this.hoverIdx : data.length - 1;
+    const focusIdx = (this.hoverIdx >= 0 && this.hoverIdx < data.length) ? this.hoverIdx : data.length - 1;
     const fc = data[focusIdx];
-    if (this.hoverIdx >= 0) {
+    if (this.hoverIdx >= 0 && this.hoverIdx < data.length) {
       const cx = xOf(focusIdx);
       ctx.save();
       ctx.setLineDash([3, 3]);
@@ -349,7 +353,8 @@ export class CandleChart {
     if (this.hudEl && fc) {
       const pct = fc.o > 0 ? ((fc.c - fc.o) / fc.o) * 100 : 0;
       const cls = pct >= 0 ? 'up' : 'dn';
-      const ts = new Date(fc.t).toISOString().slice(5, 16).replace('T', ' ');
+      const dt = new Date(fc.t);
+      const ts = Number.isFinite(dt.getTime()) ? dt.toISOString().slice(5, 16).replace('T', ' ') : '--/-- --:--';
       this.hudEl.innerHTML = `
         <span class="muted">${ts}Z</span>
         <span>O <strong>${fmtPrice(fc.o)}</strong></span>

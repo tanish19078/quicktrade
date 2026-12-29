@@ -222,8 +222,10 @@ function mountStratPanel(container) {
   };
   let feedback = '';
   let hlCheckResult = null;
+  let disposed = false;
 
   function render() {
+    if (disposed) return;
     const cfg = qtApi.config;
     const s = qtApi.status;
     const strategies = cfg?.strategies?.length
@@ -402,6 +404,7 @@ function mountStratPanel(container) {
   });
   return {
     dispose() {
+      disposed = true;
       off1();
       off2();
       container.removeEventListener('click', onClick);
@@ -424,8 +427,10 @@ function mountBacktestPanel(container, panel) {
   let running = false;
   let result = null;
   let errMsg = '';
+  let disposed = false;
 
   function render() {
+    if (disposed) return;
     const rows = (result?.results || []).map((r) => {
       const wf = r.walk_forward;
       const wfHtml = wf
@@ -475,7 +480,7 @@ function mountBacktestPanel(container, panel) {
       ${errMsg ? `<div class="dn" style="margin-bottom:6px">${esc(errMsg)}</div>` : ''}
       ${result ? `
         <div class="sec-hdr">
-          <span>RESULTS · ${(result.assets || []).join(',')} · ${num(result.ticks).toLocaleString()} TICKS · ${result.walk_forward}x WALK-FORWARD</span>
+          <span>RESULTS · ${esc((result.assets || []).join(','))} · ${num(result.ticks).toLocaleString()} TICKS · ${num(result.walk_forward)}x WALK-FORWARD</span>
           <span class="up">COMPUTED IN ${num(result.elapsed_ms).toFixed(1)} ms (4-THREAD C++20)</span>
         </div>
         <table class="dt">
@@ -506,6 +511,7 @@ function mountBacktestPanel(container, panel) {
     errMsg = '';
     render();
     const res = await qtApi.runBacktest(req);
+    if (disposed) return;
     running = false;
     if (res.ok) result = res;
     else errMsg = res.error || 'Backtest failed';
@@ -517,7 +523,7 @@ function mountBacktestPanel(container, panel) {
     panel.params.autoRun = false;
     runNow();
   }
-  return { dispose() {} };
+  return { dispose() { disposed = true; } };
 }
 
 // ---------------------------------------------------------------------------
@@ -527,31 +533,52 @@ function mountWalPanel(container) {
   let data = null;
   let filter = '';
   let loading = false;
+  let disposed = false;
+
+  container.innerHTML = `
+    <div class="ctrl-bar" style="border:1px solid var(--border);margin-bottom:6px">
+      <button id="wal-refresh" class="kbtn kbtn-amber">REFRESH WAL</button>
+      <input id="wal-filter" class="qt-input" placeholder="Filter events (kind / payload)..." style="width:220px" />
+      <span class="bar-spacer"></span>
+      <span id="wal-db-meta" class="muted"></span>
+    </div>
+    <div id="wal-body"></div>
+  `;
+
+  const btnRefresh = container.querySelector('#wal-refresh');
+  const filterIn = container.querySelector('#wal-filter');
+  const metaEl = container.querySelector('#wal-db-meta');
+  const bodyEl = container.querySelector('#wal-body');
 
   async function refresh() {
     loading = true;
-    render();
-    data = await qtApi.fetchJournal(80);
+    renderBody();
+    const res = await qtApi.fetchJournal(80);
+    if (disposed) return;
+    data = res;
     loading = false;
-    render();
+    renderBody();
   }
 
-  function render() {
+  function renderBody() {
+    if (disposed) return;
+    if (btnRefresh) {
+      btnRefresh.disabled = loading;
+      btnRefresh.textContent = loading ? 'LOADING...' : 'REFRESH WAL';
+    }
+    if (metaEl) {
+      metaEl.innerHTML = `DB: ${esc(data?.path || 'logs/journal.db')} ${data ? (data.exists ? '<span class="up">[FOUND]</span>' : '<span class="amber">[NO FILE YET]</span>') : ''}`;
+    }
+
     const rec = data?.recovery || {};
     const stops = data?.trailing_stops || [];
     const evs = (data?.events || []).filter((e) =>
       !filter || `${e.kind} ${e.payload}`.toLowerCase().includes(filter.toLowerCase())
     );
 
-    container.innerHTML = `
-      <div class="ctrl-bar" style="border:1px solid var(--border);margin-bottom:6px">
-        <button id="wal-refresh" class="kbtn kbtn-amber" ${loading ? 'disabled' : ''}>${loading ? 'LOADING...' : 'REFRESH WAL'}</button>
-        <input id="wal-filter" class="qt-input" placeholder="Filter events (kind / payload)..." value="${esc(filter)}" style="width:220px" />
-        <span class="bar-spacer"></span>
-        <span class="muted">DB: ${esc(data?.path || 'logs/journal.db')} ${data ? (data.exists ? '<span class="up">[FOUND]</span>' : '<span class="amber">[NO FILE YET]</span>') : ''}</span>
-      </div>
-
-      ${data?.ok === false ? `<div class="dn">${esc(data.error)}</div>` : `
+    bodyEl.innerHTML = data?.ok === false
+      ? `<div class="dn">${esc(data.error)}</div>`
+      : `
         <div class="kpi-grid">
           <div class="kpi-card"><div class="kpi-lbl">PERSISTED HWM</div><div class="kpi-val">${fmtUsd(rec.max_hwm_usd)}</div><div class="kpi-sub">DAILY RESET: ${rec.daily_reset_today ? '<span class="up">TODAY</span>' : 'NONE'}</div></div>
           <div class="kpi-card"><div class="kpi-lbl">REALIZED P&amp;L</div><div class="kpi-val ${clsSign(rec.realized_pnl_usd)}">${fmtUsd(rec.realized_pnl_usd, true)}</div><div class="kpi-sub">FEES ${fmtUsd(rec.fees_usd)}</div></div>
@@ -592,18 +619,17 @@ function mountWalPanel(container) {
             `).join('') : `<tr><td colspan="4" class="muted">No WAL journal events recorded on disk yet (live Hyperliquid sessions write to logs/journal.db)</td></tr>`}
           </tbody>
         </table>
-      `}
-    `;
-
-    container.querySelector('#wal-refresh')?.addEventListener('click', refresh);
-    container.querySelector('#wal-filter')?.addEventListener('input', (e) => {
-      filter = e.target.value;
-      render();
-    });
+      `;
   }
 
+  btnRefresh.addEventListener('click', refresh);
+  filterIn.addEventListener('input', (e) => {
+    filter = e.target.value;
+    renderBody();
+  });
+
   refresh();
-  return { dispose() {} };
+  return { dispose() { disposed = true; } };
 }
 
 // ---------------------------------------------------------------------------
@@ -639,8 +665,10 @@ function mountPerfPanel(container) {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const W = Math.max(200, Math.floor(rect.width));
     const H = Math.max(140, Math.floor(rect.height));
-    canvas.width = W * dpr;
-    canvas.height = H * dpr;
+    if (canvas.width !== W * dpr || canvas.height !== H * dpr) {
+      canvas.width = W * dpr;
+      canvas.height = H * dpr;
+    }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     ctx.fillStyle = '#030407';
@@ -665,7 +693,8 @@ function mountPerfPanel(container) {
       if (v > runHwm) runHwm = v;
       return Math.max(0, runHwm - v);
     });
-    const minEq = Math.min(...eqs, num(s.initial_equity_usd, eqs[0])) * 0.999;
+    const initRef = num(s.initial_equity_usd, 0) > 0 ? num(s.initial_equity_usd) : eqs[0];
+    const minEq = Math.min(...eqs, initRef) * 0.999;
     const maxEq = Math.max(...eqs, runHwm) * 1.001;
     const spanEq = Math.max(1e-6, maxEq - minEq);
     const maxDd = Math.max(1, ...dds, num(s.overall_limit_usd, 1) * 0.1);
@@ -756,8 +785,10 @@ function mountPerfPanel(container) {
 function mountBenchPanel(container) {
   let running = false;
   let data = null;
+  let disposed = false;
 
   function render() {
+    if (disposed) return;
     const rows = data?.results || [];
     const maxTps = Math.max(0.1, ...rows.map((r) => num(r.m_ticks_per_sec)));
     container.innerHTML = `
@@ -791,14 +822,16 @@ function mountBenchPanel(container) {
     container.querySelector('#bench-run')?.addEventListener('click', async () => {
       running = true;
       render();
-      data = await qtApi.runBenchmark();
+      const res = await qtApi.runBenchmark();
+      if (disposed) return;
+      data = res;
       running = false;
       render();
     });
   }
 
   render();
-  return { dispose() {} };
+  return { dispose() { disposed = true; } };
 }
 
 // ---------------------------------------------------------------------------
@@ -829,16 +862,19 @@ function mountCalcPanel(container, panel) {
     const thStart = num(lim.drawdown_throttle_start_bps, 3000);
     const thMin = num(lim.drawdown_min_scale_bps, 2500);
 
+    const equity = Math.max(0, num(form.equity));
+    const dailyHr = Math.max(0, num(form.dailyHr));
+    const overallHr = Math.max(0, num(form.overallHr));
     const baseRisk = Math.max(0, Math.min(
-      (form.equity * maxRiskBps) / 10000,
-      (form.dailyHr * dailyUseBps) / 10000,
-      (form.overallHr * overallUseBps) / 10000,
+      (equity * maxRiskBps) / 10000,
+      (dailyHr * dailyUseBps) / 10000,
+      (overallHr * overallUseBps) / 10000,
     ));
 
     // Exact SizingPolicy::drawdown_throttle_scale_bps mirror
     let scaleBps = 10000;
     if (thStart > 0 && thMin < 10000 && maxDd > 0) {
-      const ddUsed = Math.max(0, Math.min(maxDd, maxDd - form.overallHr));
+      const ddUsed = Math.max(0, Math.min(maxDd, maxDd - overallHr));
       const usedBps = (ddUsed * 10000) / maxDd;
       if (usedBps > thStart) {
         const span = Math.max(1, 10000 - thStart);
@@ -848,7 +884,8 @@ function mountCalcPanel(container, panel) {
     }
     const throttledRisk = (baseRisk * scaleBps) / 10000;
 
-    const validSide = (form.side === 'long') ? (form.stop < form.entry) : (form.stop > form.entry);
+    const validSide = form.entry > 0 && form.stop > 0 &&
+      ((form.side === 'long') ? (form.stop < form.entry) : (form.stop > form.entry));
     const gap = Math.abs(form.entry - form.stop);
     const costPerUnit = (form.entry * rtBps) / 10000;
     const effGap = gap + costPerUnit;
@@ -856,11 +893,11 @@ function mountCalcPanel(container, panel) {
 
     const isMajor = form.coin === 'BTC' || form.coin === 'ETH';
     const maxLev = isMajor ? num(lim.max_leverage_btc_eth, 3) : num(lim.max_leverage_other_crypto, 2);
-    const maxNotional = form.equity * maxLev;
+    const maxNotional = equity * maxLev;
     const levQty = form.entry > 0 ? (maxNotional / form.entry) : 0;
-    const approvedQty = Math.min(rawQty, levQty);
+    const approvedQty = Math.max(0, Math.min(rawQty, levQty));
     const notional = approvedQty * form.entry;
-    const effLev = form.equity > 0 ? notional / form.equity : 0;
+    const effLev = equity > 0 ? notional / equity : 0;
 
     const dir = form.side === 'long' ? 1 : -1;
     const beTriggerPx = validSide ? form.entry + dir * gap * (beRBps / 10000) : 0;

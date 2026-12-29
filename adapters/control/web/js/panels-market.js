@@ -11,21 +11,34 @@ import { state } from './state.js';
 import { clsSign, esc, fmtCompact, fmtFundingPct, fmtPct, fmtPrice, fmtTimeUtc, fmtUsd, normalizeCoin, num } from './utils.js';
 
 function throttle(fn, ms) {
-  let last = 0, timer = null;
-  return (...args) => {
+  let last = 0, timer = null, latestArgs = null;
+  const wrapped = (...args) => {
+    latestArgs = args;
     const now = Date.now();
     const rem = ms - (now - last);
     if (rem <= 0) {
       last = now;
-      fn(...args);
+      const callArgs = latestArgs;
+      latestArgs = null;
+      fn(...callArgs);
     } else if (!timer) {
       timer = setTimeout(() => {
         timer = null;
         last = Date.now();
-        fn(...args);
+        const callArgs = latestArgs || [];
+        latestArgs = null;
+        fn(...callArgs);
       }, rem);
     }
   };
+  wrapped.cancel = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    latestArgs = null;
+  };
+  return wrapped;
 }
 
 // ---------------------------------------------------------------------------
@@ -133,9 +146,11 @@ function mountMonPanel(container, panel) {
   const offM = markets.onChange(throttledRender);
   const offS = state.on('sector', renderRows);
   const offW = state.on('watchlist', renderRows);
+  const offSec = state.on('security', renderRows);
   return {
     dispose() {
-      offM(); offS(); offW();
+      throttledRender.cancel();
+      offM(); offS(); offW(); offSec();
       container.removeEventListener('click', onClick);
       container.classList.remove('flush');
     },
@@ -206,9 +221,9 @@ function mountGpPanel(container, panel) {
     chart.updateLivePrice(m.midPx);
   }
 
-  async function loadCandles() {
+  async function loadCandles(forceRefresh = false) {
     try {
-      const candles = await fetchCandles(panel.sec, interval, 180);
+      const candles = await fetchCandles(panel.sec, interval, 180, forceRefresh);
       if (!disposed) {
         chart.setData(candles);
         syncQtOverlay();
@@ -236,15 +251,17 @@ function mountGpPanel(container, panel) {
 
   syncQtOverlay();
   syncMarketHeader();
-  loadCandles();
+  loadCandles(false);
 
-  const offM = markets.onChange(throttle(syncMarketHeader, 300));
+  const throttledHeader = throttle(syncMarketHeader, 300);
+  const offM = markets.onChange(throttledHeader);
   const offQ = qtApi.on('status', syncQtOverlay);
-  const poll = setInterval(loadCandles, 30_000);
+  const poll = setInterval(() => loadCandles(true), 30_000);
 
   return {
     dispose() {
       disposed = true;
+      throttledHeader.cancel();
       clearInterval(poll);
       offM();
       offQ();
@@ -331,7 +348,8 @@ function mountBookPanel(container, panel) {
     `).join('') || `<div class="muted" style="padding:6px">Waiting for live Mainnet prints...</div>`;
   }
 
-  const offBook = hlWs.subscribe({ type: 'l2Book', coin: panel.sec }, throttle(renderBook, 120));
+  const throttledBook = throttle(renderBook, 120);
+  const offBook = hlWs.subscribe({ type: 'l2Book', coin: panel.sec }, throttledBook);
   const offTrades = hlWs.subscribe({ type: 'trades', coin: panel.sec }, (batch) => {
     for (const tr of batch) {
       trades.unshift({ px: Number(tr.px), sz: Number(tr.sz), side: tr.side, time: Number(tr.time) });
@@ -343,6 +361,7 @@ function mountBookPanel(container, panel) {
 
   return {
     dispose() {
+      throttledBook.cancel();
       offBook();
       offTrades();
       container.classList.remove('flush');
@@ -372,7 +391,9 @@ function mountFundPanel(container, panel) {
         ${hist.length ? hist.slice(-96).map((h) => {
           const pct = Math.max(6, Math.round((Math.abs(h.fundingRate) / maxAbs) * 100));
           const col = h.fundingRate >= 0 ? 'var(--green)' : 'var(--red)';
-          return `<div style="flex:1;height:${pct}%;background:${col};opacity:0.85" title="${new Date(h.time).toISOString().slice(5,16)}Z: ${fmtFundingPct(h.fundingRate)}"></div>`;
+          const dt = new Date(h.time);
+          const lbl = Number.isFinite(dt.getTime()) ? `${dt.toISOString().slice(5, 16)}Z` : '--';
+          return `<div style="flex:1;height:${pct}%;background:${col};opacity:0.85" title="${esc(lbl)}: ${fmtFundingPct(h.fundingRate)}"></div>`;
         }).join('') : `<span class="muted">Loading ${esc(panel.sec)} funding history...</span>`}
       </div>
 
@@ -407,8 +428,9 @@ function mountFundPanel(container, panel) {
     if (!disposed) { hist = rows; render(); }
   }).catch(() => {});
 
-  const off = markets.onChange(throttle(render, 2000));
-  return { dispose() { disposed = true; off(); container.removeEventListener('click', onClick); } };
+  const throttledRender = throttle(render, 2000);
+  const off = markets.onChange(throttledRender);
+  return { dispose() { disposed = true; throttledRender.cancel(); off(); container.removeEventListener('click', onClick); } };
 }
 
 // ---------------------------------------------------------------------------
@@ -457,9 +479,10 @@ function mountMostPanel(container, panel) {
   container.addEventListener('click', onClick);
 
   render();
-  const offM = markets.onChange(throttle(render, 1500));
+  const throttledRender = throttle(render, 1500);
+  const offM = markets.onChange(throttledRender);
   const offS = state.on('sector', render);
-  return { dispose() { offM(); offS(); container.removeEventListener('click', onClick); } };
+  return { dispose() { throttledRender.cancel(); offM(); offS(); container.removeEventListener('click', onClick); } };
 }
 
 // ---------------------------------------------------------------------------
@@ -500,9 +523,10 @@ function mountImapPanel(container, panel) {
   container.addEventListener('click', onClick);
 
   render();
-  const offM = markets.onChange(throttle(render, 1500));
+  const throttledRender = throttle(render, 1500);
+  const offM = markets.onChange(throttledRender);
   const offS = state.on('sector', render);
-  return { dispose() { offM(); offS(); container.removeEventListener('click', onClick); } };
+  return { dispose() { throttledRender.cancel(); offM(); offS(); container.removeEventListener('click', onClick); } };
 }
 
 // ---------------------------------------------------------------------------
@@ -551,17 +575,24 @@ function evalScreener(expr, list) {
 function mountEqsPanel(container, panel) {
   let expr = panel.params?.expr || 'VOL>10M';
 
-  function render() {
+  container.innerHTML = `
+    <div class="ctrl-bar" style="border:1px solid var(--border);margin-bottom:6px">
+      <label class="amber bold">EXPR</label>
+      <input id="eqs-expr" class="qt-input" style="flex:1;min-width:180px" value="${esc(expr)}" placeholder="e.g. CHG>2 VOL>10M OI>5M FUND<0 LEV>=20" />
+      <button class="tbtn" data-p="CHG>3 VOL>10M">MOMENTUM</button>
+      <button class="tbtn" data-p="VOL>50M">LIQUID &gt;50M</button>
+      <button class="tbtn" data-p="FUND<0 VOL>5M">NEG FUND</button>
+      <button class="tbtn" data-p="SECTOR=EQUITY">EQUITIES</button>
+    </div>
+    <div id="eqs-body"></div>
+  `;
+
+  const exprIn = container.querySelector('#eqs-expr');
+  const bodyEl = container.querySelector('#eqs-body');
+
+  function renderBody() {
     const matches = evalScreener(expr, markets.list);
-    container.innerHTML = `
-      <div class="ctrl-bar" style="border:1px solid var(--border);margin-bottom:6px">
-        <label class="amber bold">EXPR</label>
-        <input id="eqs-expr" class="qt-input" style="flex:1;min-width:180px" value="${esc(expr)}" placeholder="e.g. CHG>2 VOL>10M OI>5M FUND<0 LEV>=20" />
-        <button class="tbtn" data-p="CHG>3 VOL>10M">MOMENTUM</button>
-        <button class="tbtn" data-p="VOL>50M">LIQUID &gt;50M</button>
-        <button class="tbtn" data-p="FUND<0 VOL>5M">NEG FUND</button>
-        <button class="tbtn" data-p="SECTOR=EQUITY">EQUITIES</button>
-      </div>
+    bodyEl.innerHTML = `
       <div class="sec-hdr"><span>MATCHED SECURITIES: ${matches.length}</span><span class="muted">FIELDS: CHG VOL OI FUND APR LEV PX SECTOR</span></div>
       <table class="dt">
         <thead><tr><th>TICKER</th><th>SECT</th><th class="num">LAST</th><th class="num">24H %</th><th class="num">24H VOL</th><th class="num">OI</th><th class="num">1H FUND</th><th class="num">LEV</th></tr></thead>
@@ -581,24 +612,25 @@ function mountEqsPanel(container, panel) {
         </tbody>
       </table>
     `;
-
-    container.querySelector('#eqs-expr')?.addEventListener('change', (e) => {
-      expr = e.target.value.trim();
-      render();
-    });
   }
+
+  exprIn.addEventListener('input', () => {
+    expr = exprIn.value.trim();
+    renderBody();
+  });
 
   const onClick = (e) => {
     const p = e.target.closest('[data-p]')?.dataset.p;
-    if (p) { expr = p; render(); return; }
+    if (p) { expr = p; exprIn.value = p; renderBody(); return; }
     const row = e.target.closest('tr[data-coin]');
     if (row) state.setPanelSecurity(panel.id, row.dataset.coin);
   };
   container.addEventListener('click', onClick);
 
-  render();
-  const off = markets.onChange(throttle(render, 2000));
-  return { dispose() { off(); container.removeEventListener('click', onClick); } };
+  renderBody();
+  const throttledRender = throttle(renderBody, 2000);
+  const off = markets.onChange(throttledRender);
+  return { dispose() { throttledRender.cancel(); off(); container.removeEventListener('click', onClick); } };
 }
 
 // ---------------------------------------------------------------------------
@@ -647,8 +679,9 @@ function mountDesPanel(container, panel) {
   container.addEventListener('click', onClick);
 
   render();
-  const off = markets.onChange(throttle(render, 1000));
-  return { dispose() { off(); container.removeEventListener('click', onClick); } };
+  const throttledRender = throttle(render, 1000);
+  const off = markets.onChange(throttledRender);
+  return { dispose() { throttledRender.cancel(); off(); container.removeEventListener('click', onClick); } };
 }
 
 // ---------------------------------------------------------------------------
@@ -659,34 +692,27 @@ function mountPortPanel(container, panel) {
   let walletData = null;
   let walletErr = '';
   let loading = false;
+  let disposed = false;
 
-  async function lookup() {
-    if (!addr || !addr.startsWith('0x') || addr.length < 40) {
-      walletErr = 'Enter a valid 0x... Hyperliquid Mainnet address';
-      render();
-      return;
-    }
-    localStorage.setItem('qt_port_addr', addr);
-    loading = true;
-    walletErr = '';
-    render();
-    try {
-      walletData = await fetchPublicWallet(addr);
-    } catch (err) {
-      walletErr = err.message || 'Lookup failed';
-      walletData = null;
-    } finally {
-      loading = false;
-      render();
-    }
-  }
+  container.innerHTML = `
+    <div id="port-qt-body"></div>
+    <div class="sec-hdr"><span>PUBLIC HYPERLIQUID MAINNET WALLET INSPECTOR (READ-ONLY)</span></div>
+    <div class="ctrl-bar" style="border:1px solid var(--border);margin-bottom:6px">
+      <input id="port-addr" class="qt-input" style="flex:1" placeholder="0x... Hyperliquid Mainnet address (read-only /info lookup)" value="${esc(addr)}" />
+      <button id="port-load" class="kbtn kbtn-amber">INSPECT</button>
+    </div>
+    <div id="port-wallet-body"></div>
+  `;
 
-  function render() {
+  const qtBody = container.querySelector('#port-qt-body');
+  const addrIn = container.querySelector('#port-addr');
+  const loadBtn = container.querySelector('#port-load');
+  const walletBody = container.querySelector('#port-wallet-body');
+
+  function renderQt() {
+    if (disposed) return;
     const qtPos = qtApi.status?.open_positions || [];
-    const ms = walletData?.state?.marginSummary;
-    const ap = (walletData?.state?.assetPositions || []).filter((x) => Number(x?.position?.szi || 0) !== 0);
-
-    container.innerHTML = `
+    qtBody.innerHTML = `
       <div class="sec-hdr"><span>QUICKTRADE C++20 ENGINE POSITIONS (${qtPos.length})</span><span>EQ ${fmtUsd(qtApi.status?.equity_usd)}</span></div>
       <table class="dt" style="margin-bottom:8px">
         <thead><tr><th>ASSET</th><th>SIDE</th><th class="num">QTY</th><th class="num">ENTRY</th><th class="num">MARK</th><th class="num">STOP</th><th class="num">uPNL</th></tr></thead>
@@ -704,12 +730,16 @@ function mountPortPanel(container, panel) {
           `).join('') : `<tr><td colspan="7" class="muted">No active QuickTrade positions</td></tr>`}
         </tbody>
       </table>
+    `;
+  }
 
-      <div class="sec-hdr"><span>PUBLIC HYPERLIQUID MAINNET WALLET INSPECTOR (READ-ONLY)</span></div>
-      <div class="ctrl-bar" style="border:1px solid var(--border);margin-bottom:6px">
-        <input id="port-addr" class="qt-input" style="flex:1" placeholder="0x... Hyperliquid Mainnet address (read-only /info lookup)" value="${esc(addr)}" />
-        <button id="port-load" class="kbtn kbtn-amber" ${loading ? 'disabled' : ''}>${loading ? 'LOADING...' : 'INSPECT'}</button>
-      </div>
+  function renderWallet() {
+    if (disposed) return;
+    loadBtn.disabled = loading;
+    loadBtn.textContent = loading ? 'LOADING...' : 'INSPECT';
+    const ms = walletData?.state?.marginSummary;
+    const ap = (walletData?.state?.assetPositions || []).filter((x) => Number(x?.position?.szi || 0) !== 0);
+    walletBody.innerHTML = `
       ${walletErr ? `<div class="dn" style="margin-bottom:6px">${esc(walletErr)}</div>` : ''}
       ${ms ? `
         <div class="kpi-grid">
@@ -739,12 +769,37 @@ function mountPortPanel(container, panel) {
         </table>
       ` : ''}
     `;
-
-    container.querySelector('#port-load')?.addEventListener('click', () => {
-      addr = container.querySelector('#port-addr')?.value.trim() || '';
-      lookup();
-    });
   }
+
+  async function lookup() {
+    addr = addrIn.value.trim();
+    if (!addr || !addr.startsWith('0x') || addr.length < 40) {
+      walletErr = 'Enter a valid 0x... Hyperliquid Mainnet address';
+      renderWallet();
+      return;
+    }
+    localStorage.setItem('qt_port_addr', addr);
+    loading = true;
+    walletErr = '';
+    renderWallet();
+    try {
+      const res = await fetchPublicWallet(addr);
+      if (disposed) return;
+      walletData = res;
+    } catch (err) {
+      if (disposed) return;
+      walletErr = err.message || 'Lookup failed';
+      walletData = null;
+    } finally {
+      if (!disposed) {
+        loading = false;
+        renderWallet();
+      }
+    }
+  }
+
+  loadBtn.addEventListener('click', lookup);
+  addrIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') lookup(); });
 
   const onClick = (e) => {
     const row = e.target.closest('tr[data-coin]');
@@ -752,29 +807,37 @@ function mountPortPanel(container, panel) {
   };
   container.addEventListener('click', onClick);
 
-  render();
-  const off = qtApi.on('status', render);
-  return { dispose() { off(); container.removeEventListener('click', onClick); } };
+  renderQt();
+  renderWallet();
+  const off = qtApi.on('status', renderQt);
+  return { dispose() { disposed = true; off(); container.removeEventListener('click', onClick); } };
 }
 
 // ---------------------------------------------------------------------------
 // 10. W <GO> — Live Watchlist
 // ---------------------------------------------------------------------------
 function mountWatchPanel(container, panel) {
-  function render() {
-    container.innerHTML = `
-      <div class="ctrl-bar" style="border:1px solid var(--border);margin-bottom:6px">
-        <input id="w-add-in" class="qt-input" placeholder="Add coin (e.g. HYPE, xyz:NVDA)" style="width:200px" />
-        <button id="w-add-btn" class="kbtn kbtn-amber">ADD</button>
-      </div>
+  container.innerHTML = `
+    <div class="ctrl-bar" style="border:1px solid var(--border);margin-bottom:6px">
+      <input id="w-add-in" class="qt-input" placeholder="Add coin (e.g. HYPE, kPEPE, xyz:NVDA)" style="width:220px" />
+      <button id="w-add-btn" class="kbtn kbtn-amber">ADD</button>
+    </div>
+    <div id="w-body"></div>
+  `;
+  const addIn = container.querySelector('#w-add-in');
+  const addBtn = container.querySelector('#w-add-btn');
+  const bodyEl = container.querySelector('#w-body');
+
+  function renderBody() {
+    bodyEl.innerHTML = `
       <table class="dt">
         <thead><tr><th>TICKER</th><th>SECT</th><th class="num">LAST</th><th class="num">24H %</th><th class="num">VOL</th><th class="num">1H FUND</th><th></th></tr></thead>
         <tbody>
           ${state.watchlist.map((c) => {
             const m = markets.get(c);
             return `
-              <tr class="clickable" data-coin="${esc(c)}">
-                <td class="amber bold">${esc(c)}</td>
+              <tr class="clickable" data-coin="${esc(m?.coin || c)}">
+                <td class="amber bold">${esc(m?.coin || c)}</td>
                 <td class="muted">${esc(m?.sector || '—')}</td>
                 <td class="num bold">${m ? fmtPrice(m.midPx) : '—'}</td>
                 <td class="num ${m ? clsSign(m.chgPct) : 'muted'} bold">${m ? fmtPct(m.chgPct) : '—'}</td>
@@ -787,11 +850,17 @@ function mountWatchPanel(container, panel) {
         </tbody>
       </table>
     `;
-    container.querySelector('#w-add-btn')?.addEventListener('click', () => {
-      const v = container.querySelector('#w-add-in')?.value.trim();
-      if (v) state.toggleWatch(normalizeCoin(v));
-    });
   }
+
+  const doAdd = () => {
+    const v = addIn.value.trim();
+    if (v) {
+      state.toggleWatch(normalizeCoin(v));
+      addIn.value = '';
+    }
+  };
+  addBtn.addEventListener('click', doAdd);
+  addIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') doAdd(); });
 
   const onClick = (e) => {
     const rm = e.target.closest('[data-rm]')?.dataset.rm;
@@ -801,25 +870,36 @@ function mountWatchPanel(container, panel) {
   };
   container.addEventListener('click', onClick);
 
-  render();
-  const offM = markets.onChange(throttle(render, 800));
-  const offW = state.on('watchlist', render);
-  return { dispose() { offM(); offW(); container.removeEventListener('click', onClick); } };
+  renderBody();
+  const throttledRender = throttle(renderBody, 800);
+  const offM = markets.onChange(throttledRender);
+  const offW = state.on('watchlist', renderBody);
+  return { dispose() { throttledRender.cancel(); offM(); offW(); container.removeEventListener('click', onClick); } };
 }
 
 // ---------------------------------------------------------------------------
 // 11. ALRT <GO> — Live Mainnet Price Alerts
 // ---------------------------------------------------------------------------
 function mountAlertPanel(container, panel) {
-  function render() {
-    const refPx = markets.getPrice(panel.sec) || '';
-    container.innerHTML = `
-      <div class="ctrl-bar" style="border:1px solid var(--border);margin-bottom:6px">
-        <input id="al-coin" class="qt-input" style="width:82px" value="${esc(panel.sec)}" />
-        <select id="al-op" class="qt-select"><option value=">=">&gt;=</option><option value="<=">&lt;=</option></select>
-        <input id="al-px" class="qt-input" type="number" step="any" style="width:100px" value="${esc(refPx)}" placeholder="Target price" />
-        <button id="al-add" class="kbtn kbtn-amber">SET ALERT</button>
-      </div>
+  const refPx = markets.getPrice(panel.sec) || '';
+  container.innerHTML = `
+    <div class="ctrl-bar" style="border:1px solid var(--border);margin-bottom:6px">
+      <input id="al-coin" class="qt-input" style="width:82px" value="${esc(panel.sec)}" />
+      <select id="al-op" class="qt-select"><option value=">=">&gt;=</option><option value="<=">&lt;=</option></select>
+      <input id="al-px" class="qt-input" type="number" step="any" style="width:100px" value="${esc(refPx)}" placeholder="Target price" />
+      <button id="al-add" class="kbtn kbtn-amber">SET ALERT</button>
+    </div>
+    <div id="al-body"></div>
+  `;
+
+  const coinIn = container.querySelector('#al-coin');
+  const opSel = container.querySelector('#al-op');
+  const pxIn = container.querySelector('#al-px');
+  const addBtn = container.querySelector('#al-add');
+  const bodyEl = container.querySelector('#al-body');
+
+  function renderBody() {
+    bodyEl.innerHTML = `
       <table class="dt">
         <thead><tr><th>COIN</th><th>CONDITION</th><th class="num">LIVE PX</th><th>STATUS</th><th></th></tr></thead>
         <tbody>
@@ -838,13 +918,14 @@ function mountAlertPanel(container, panel) {
         </tbody>
       </table>
     `;
-    container.querySelector('#al-add')?.addEventListener('click', () => {
-      const c = container.querySelector('#al-coin')?.value.trim();
-      const op = container.querySelector('#al-op')?.value;
-      const px = Number(container.querySelector('#al-px')?.value);
-      if (c && px > 0) state.addAlert(c, op, px);
-    });
   }
+
+  addBtn.addEventListener('click', () => {
+    const c = coinIn.value.trim();
+    const op = opSel.value;
+    const px = Number(pxIn.value);
+    if (c && px > 0) state.addAlert(c, op, px);
+  });
 
   const onClick = (e) => {
     const del = e.target.closest('[data-del]')?.dataset.del;
@@ -854,10 +935,11 @@ function mountAlertPanel(container, panel) {
   };
   container.addEventListener('click', onClick);
 
-  render();
-  const offM = markets.onChange(throttle(render, 1200));
-  const offA = state.on('alerts', render);
-  return { dispose() { offM(); offA(); container.removeEventListener('click', onClick); } };
+  renderBody();
+  const throttledRender = throttle(renderBody, 1200);
+  const offM = markets.onChange(throttledRender);
+  const offA = state.on('alerts', renderBody);
+  return { dispose() { throttledRender.cancel(); offM(); offA(); container.removeEventListener('click', onClick); } };
 }
 
 // ---------------------------------------------------------------------------

@@ -238,7 +238,7 @@ int main(int argc, char** argv) {
     try {
       quicktrade::core::SystemClock wall;
       const auto now_ns = wall.now_ns();
-      quicktrade::persist::Journal journal(journal_report_path);
+      quicktrade::persist::Journal journal(journal_report_path, /*read_only=*/true);
       const auto rec = journal.reconstruct_state(now_ns);
       quicktrade::risk::TrailingStopTracker trail;
       if (auto blob = journal.get_strategy_state("trailing_stops"); blob.has_value()) {

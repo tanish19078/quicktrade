@@ -16,10 +16,14 @@
 namespace quicktrade::control {
 
 struct HttpRequest {
-  std::string method;  // "GET", "POST", "OPTIONS"
-  std::string path;    // "/api/status" (query string stripped)
+  std::string method;        // "GET", "POST", "OPTIONS"
+  std::string path;          // "/api/status" (query string stripped)
   std::string query;
   std::string body;
+  std::string host;          // lowercased Host header (DNS rebinding guard)
+  std::string origin;        // lowercased Origin header (CSRF guard)
+  std::string content_type;  // lowercased Content-Type header
+  std::string client_header; // X-QuickTrade-Client header if present
 };
 
 struct HttpReply {
@@ -42,6 +46,11 @@ struct HttpReply {
 // Pure HTTP/1.1 request parser and response serializer (zero network I/O, unit-testable).
 std::optional<HttpRequest> parse_http_request(std::string_view raw);
 std::string serialize_http_reply(const HttpReply& reply);
+
+// Validate loopback Host (anti-DNS-rebinding), Origin (anti-CSRF), and POST Content-Type.
+// Returns 403 HttpReply when blocked, or std::nullopt when request passes security checks.
+std::optional<HttpReply> validate_loopback_security(const HttpRequest& req,
+                                                    std::string_view bind_addr);
 
 // Strict static asset loader confined to web_root.
 // Returns 200 with MIME type if file exists inside web_root, 403 on path traversal or

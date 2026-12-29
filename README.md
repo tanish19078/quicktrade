@@ -28,7 +28,7 @@ quicktrade/
 │   └── strategies/
 ├── adapters/               # Optional I/O & UI layers strictly isolated from quicktrade_core
 │   ├── hyperliquid/        # quicktrade_hyperliquid (Keccak-256, MsgPack, EIP-712, HTTP/2, TLS WS)
-│   └── control/            # quicktrade_control (loopback HTTP/1.1 + embedded one-click web UI)
+│   └── control/            # quicktrade_control (loopback HTTP/1.1 + Bloomberg-style web terminal in web/)
 ├── apps/
 │   ├── agent/              # quicktrade_agent CLI (--sim, --bench, --serve, --live-hl, --hl-*-check)
 │   └── backtest/           # quicktrade_backtest historical CSV backtester
@@ -88,9 +88,11 @@ ctest --test-dir build --output-on-failure
 
 Convenience shortcuts via [Makefile](Makefile) (`make test`, `make bench`, `make serve`, `make sim`, `make backtest`, `make hl-info`, `make hl-ws`) and [Dockerfile](Dockerfile) (`docker build -t quicktrade .`) are also included.
 
-## One-Click Web Control Terminal (`--serve`)
+## QuickTrade Bloomberg-Style Web Terminal (`--serve`)
 
-Launch the embedded local web dashboard (zero npm/Node/Python build steps, loopback-only `127.0.0.1:8080` by default) with one-click start/stop, strategy & mode selector (`Offline Simulator` or `Hyperliquid Testnet WS`), multi-asset portfolio input (`BTC,ETH,SOL`) with live per-coin ticker strip, live SVG equity curve, open positions, live event stream, on-demand 50k benchmark, Testnet ping, and an **Emergency KILL & FLATTEN** button:
+Launch the zero-bundler, loopback-only (`127.0.0.1:8080`, CSRF & DNS-rebinding guarded) QuickTrade Terminal combining:
+- **Public Hyperliquid Mainnet Market Plane (Browser-Direct, Zero Keys):** Multi-sector live perp monitor (`MON`), high-DPI candlesticks with `MA/BOLL/RSI` + live QuickTrade Entry/Stop/Breakeven overlays (`GP`), live Mainnet L2 orderbook depth + tape (`BOOK`), funding history (`FUND`), 24H movers (`MOST`), sector heatmap (`IMAP`), expression screener (`EQS`), security specs (`DES`), public wallet inspector (`PORT`), watchlist (`W`), and live price alerts (`ALRT`) across 7 layouts (`1`, `2`, `1+2`, `4`, `TOP`, `6`, `FREE`), link groups (`A/B/C`), and `<GO>` command autocomplete.
+- **Native C++20 Survival & Execution Plane (Loopback `127.0.0.1`):** Survival risk cockpit with `StateMachine` stepper, 70% kill-switch trip meters, Portfolio Open Heat, and drawdown throttle (`RISK`), strategy/session launcher with Mainnet execution double-lock (`STRAT`), 4-thread parallel walk-forward backtest lab (`BT`), read-only SQLite WAL crash-recovery inspector (`WAL`), live equity & drawdown curve (`PERF`), 50k-tick throughput benchmark (`BENCH`), and fixed-point sizing/1.2R breakeven calculator (`CALC`), plus instant **Emergency KILL & FLATTEN**.
 
 ```powershell
 # Windows (PowerShell): builds if needed, launches server, and opens browser
@@ -100,7 +102,7 @@ Launch the embedded local web dashboard (zero npm/Node/Python build steps, loopb
 # Linux / macOS: builds if needed, launches server, and opens browser
 ./scripts/start.sh
 
-# Or directly from the binary:
+# Or directly from the binary (auto-discovers adapters/control/web or override via --web-dir):
 ./build/apps/agent/quicktrade_agent --serve --port 8080
 ```
 

@@ -249,25 +249,57 @@ class TerminalState {
     this.emit('panel', panelId);
   }
 
+  // Functions whose body depends on panel.sec and should remount when security changes.
+  _needsRemountOnSecurity(fn) {
+    return fn === 'GP' || fn === 'BOOK' || fn === 'FUND' || fn === 'DES' || fn === 'CALC' || fn === 'PORT';
+  }
+
   setPanelSecurity(panelId, coin, recordHistory = true) {
     const sec = normalizeCoin(coin);
     const src = this.panels[panelId];
     if (!src) return;
     if (recordHistory) this.pushHistory(src);
-    const updated = new Set([panelId]);
+    const remount = new Set();
     src.sec = sec;
+    if (this._needsRemountOnSecurity(src.fn)) remount.add(src.id);
     if (src.link && src.link !== '-') {
       for (const p of this.panels) {
         if (p.link === src.link) {
           p.sec = sec;
-          updated.add(p.id);
+          if (this._needsRemountOnSecurity(p.fn)) remount.add(p.id);
         }
       }
     }
     this.save();
     this.updateHash();
-    for (const id of updated) this.emit('panel', id);
+    for (const id of remount) this.emit('panel', id);
     this.emit('security', { sec, link: src.link });
+    this.emit('active', this.activePanelId);
+  }
+
+  // Atomic security + function change (single history push, single panel remount).
+  setPanelSecurityAndFunction(panelId, coin, fn, extraParams = null) {
+    const sec = normalizeCoin(coin);
+    const src = this.panels[panelId];
+    if (!src) return;
+    this.pushHistory(src);
+    src.sec = sec;
+    src.fn = fn;
+    if (extraParams) src.params = { ...src.params, ...extraParams };
+    const remount = new Set([panelId]);
+    if (src.link && src.link !== '-') {
+      for (const p of this.panels) {
+        if (p.id !== panelId && p.link === src.link) {
+          p.sec = sec;
+          if (this._needsRemountOnSecurity(p.fn)) remount.add(p.id);
+        }
+      }
+    }
+    this.save();
+    this.updateHash();
+    for (const id of remount) this.emit('panel', id);
+    this.emit('security', { sec, link: src.link });
+    this.emit('active', this.activePanelId);
   }
 
   updatePanelParams(panelId, patch) {

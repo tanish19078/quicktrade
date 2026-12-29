@@ -39,9 +39,12 @@ class QuickTradeApi {
   }
 
   async _json(url, opts = undefined) {
+    const headers = opts?.body
+      ? { 'Content-Type': 'application/json', 'X-QuickTrade-Client': '1' }
+      : { 'X-QuickTrade-Client': '1' };
     const resp = await fetch(url, {
       cache: 'no-store',
-      headers: opts?.body ? { 'Content-Type': 'application/json' } : undefined,
+      headers,
       ...opts,
     });
     const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));

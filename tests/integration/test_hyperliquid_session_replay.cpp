@@ -392,7 +392,23 @@ class SimulatedHyperliquidVenue final : public HttpTransport, public WsTransport
       }
 
       if (atype == "cancel") {
-        open_orders.clear();
+        if (j["action"].contains("cancels") && j["action"]["cancels"].is_array()) {
+          std::vector<std::uint64_t> cancel_oids;
+          for (const auto& c : j["action"]["cancels"]) {
+            if (c.contains("o") && c["o"].is_number_unsigned()) {
+              cancel_oids.push_back(c["o"].get<std::uint64_t>());
+            }
+          }
+          open_orders.erase(
+              std::remove_if(open_orders.begin(), open_orders.end(),
+                             [&](const MockOpenOrder& o) {
+                               return std::find(cancel_oids.begin(), cancel_oids.end(), o.oid) !=
+                                      cancel_oids.end();
+                             }),
+              open_orders.end());
+        } else {
+          open_orders.clear();
+        }
         cv.notify_all();
         return {200, R"({"status":"ok","response":{"type":"cancel"}})", ""};
       }
@@ -1098,6 +1114,195 @@ TEST(HyperliquidSessionReplayTest, OptimisticPositionMirrorBlocksSameBatchStacki
       << "kill triggered before any post-entry REST reconcile";
   EXPECT_TRUE(venue.positions.empty())
       << "flatten_all before REST reconcile must still close optimistically-mirrored live position";
+}
+
+TEST(HyperliquidSessionReplayTest, ManualOrderSingleCloseSweepsRestingTriggerOrdersAndPreventsPostCloseAmend) {
+  ScopedTempDb db("manual_order_close");
+  constexpr core::Nanos kBootNs = 1'798'196'400LL * 1'000'000'000LL;
+  AtomicFakeClock clock{kBootNs};
+  SimulatedHyperliquidVenue venue;
+  venue.account_value = "10000.0";
+  venue.mids["BTC"] = "60000.0";
+  venue.mids["ETH"] = "3000.0";
+  // Existing ETH position + protective ETH stop MUST remain untouched when closing BTC.
+  venue.positions.push_back({"ETH", "0.2", "3000.0", "200.0", "0.0"});
+  venue.open_orders.push_back(
+      {"ETH", 5555, "0xethsl", "A", true, true, "Stop Market", "2900.0", "2850.0", "0.2"});
+
+  std::atomic<bool> stop_req{false};
+  std::atomic<bool> kill_req{false};
+  std::mutex q_mu;
+  std::vector<HyperliquidManualAction> pending_actions;
+  std::atomic<int> phase{0};
+  HyperliquidManualResult entry_res;
+  HyperliquidManualResult close_res;
+  std::atomic<bool> cancelled_cb_invoked{false};
+
+  auto enqueue = [&](HyperliquidManualAction act) {
+    std::lock_guard<std::mutex> lk(q_mu);
+    pending_actions.push_back(std::move(act));
+  };
+
+  // Phase 1: After initial LIVE tick, enqueue a cancelled action (must NEVER execute) + valid BTC long.
+  venue.ws_steps.push_back({
+      nullptr,
+      [&] { clock.advance(500'000'000LL); },
+      {WsPollResult::Status::Message,
+       R"({"channel":"allMids","data":{"mids":{"BTC":"60000.0","ETH":"3000.0"}}})", ""},
+  });
+  // Phase 2: After manual BTC entry + manual BTC close both complete, push a +5% BTC rally ($63,000)
+  // to prove no stale TrailingStopTracker entry triggers amend_stop_loss on flat BTC!
+  venue.ws_steps.push_back({
+      [&] { return phase.load(std::memory_order_acquire) >= 2; },
+      [&] {
+        clock.advance(500'000'000LL);
+        venue.mids["BTC"] = "63000.0";
+      },
+      {WsPollResult::Status::Message,
+       R"({"channel":"allMids","data":{"mids":{"BTC":"63000.0"}}})", ""},
+  });
+
+  HyperliquidSessionCallbacks cbs;
+  cbs.drain_manual_actions = [&](std::vector<HyperliquidManualAction>& out) {
+    std::lock_guard<std::mutex> lk(q_mu);
+    for (auto& a : pending_actions) out.push_back(std::move(a));
+    pending_actions.clear();
+  };
+  cbs.on_telemetry = [&](const HyperliquidSessionSnapshot& s) {
+    int p = phase.load(std::memory_order_acquire);
+    if (p == 0 && s.ticks >= 1) {
+      phase.store(1, std::memory_order_release);
+      // 1a. Timed-out/cancelled action: try_begin() returns false -> MUST be skipped!
+      HyperliquidManualAction stale;
+      stale.type = HyperliquidManualAction::Type::SubmitIntent;
+      stale.intent.asset_base = "BTC";
+      stale.intent.kind = schemas::v1::IntentKindV1::OpenLong;
+      stale.intent.suggested_entry_price_micro = 60'000LL * core::kMicroPerUnit;
+      stale.intent.stop_loss_price_micro = 59'000LL * core::kMicroPerUnit;
+      stale.try_begin = []() { return false; };
+      stale.complete = [&](HyperliquidManualResult) {
+        cancelled_cb_invoked.store(true, std::memory_order_release);
+      };
+      enqueue(std::move(stale));
+
+      // 1b. Live manual BTC long entry (auto-sized qty=0 with SL=$59k, TP=$66k).
+      HyperliquidManualAction buy;
+      buy.type = HyperliquidManualAction::Type::SubmitIntent;
+      buy.intent.asset_base = "BTC";
+      buy.intent.kind = schemas::v1::IntentKindV1::OpenLong;
+      buy.intent.quantity_nano = 0;
+      buy.intent.suggested_entry_price_micro = 60'000LL * core::kMicroPerUnit;
+      buy.intent.stop_loss_price_micro = 59'000LL * core::kMicroPerUnit;
+      buy.intent.take_profit_price_micro = 66'000LL * core::kMicroPerUnit;
+      buy.try_begin = []() { return true; };
+      buy.complete = [&](HyperliquidManualResult r) {
+        entry_res = std::move(r);
+        // Immediately queue single-position close of BTC!
+        HyperliquidManualAction cl;
+        cl.type = HyperliquidManualAction::Type::ClosePosition;
+        cl.close_asset = "BTC";
+        cl.try_begin = []() { return true; };
+        cl.complete = [&](HyperliquidManualResult cr) {
+          close_res = std::move(cr);
+          phase.store(2, std::memory_order_release);
+          venue.cv.notify_all();
+        };
+        enqueue(std::move(cl));
+      };
+      enqueue(std::move(buy));
+    } else if (p == 2 && s.ticks >= 3) {
+      stop_req.store(true, std::memory_order_release);
+    }
+  };
+
+  auto signer = HyperliquidSigner::from_hex_key(kTestPrivKey);
+  ASSERT_TRUE(signer.has_value());
+
+  auto scfg = make_test_session_cfg(db.path, /*use_ws=*/true);
+  scfg.assets = {"BTC", "ETH"};
+  scfg.reconcile_ms = 60000;
+
+  HyperliquidSession session(make_test_runtime_cfg(), scfg, std::move(*signer), venue, &venue,
+                             clock, std::move(cbs));
+  session.set_strategy_factory([](std::string_view, std::string_view, std::string_view asset) {
+    return std::make_unique<OneShotLongStrategy>(
+        std::string(asset), 1'000LL * core::kMicroPerUnit, 0, 10'000'000LL,
+        [](core::Price) { return false; });
+  });
+
+  const auto summary = session.run(stop_req, kill_req);
+  ASSERT_TRUE(summary.ok) << summary.error;
+  EXPECT_FALSE(cancelled_cb_invoked.load()) << "timed-out cancelled action must never run";
+  EXPECT_TRUE(entry_res.ok) << entry_res.detail;
+  EXPECT_TRUE(close_res.ok) << close_res.detail;
+  EXPECT_EQ(summary.intents_sent, 1);
+  EXPECT_EQ(summary.stops_amended, 0)
+      << "rally to $63k after manual close must NOT amend or place stop on flat BTC";
+
+  // Verify ETH position and ETH stop (oid=5555) survived untouched while BTC triggers were swept!
+  ASSERT_EQ(venue.positions.size(), 1u);
+  EXPECT_EQ(venue.positions[0].coin, "ETH");
+  ASSERT_EQ(venue.open_orders.size(), 1u);
+  EXPECT_EQ(venue.open_orders[0].coin, "ETH");
+  EXPECT_EQ(venue.open_orders[0].oid, 5555u);
+}
+
+TEST(HyperliquidSessionReplayTest, MultiPositionReconcileSweepsFlatCoinOrphanTriggersOnly) {
+  ScopedTempDb db("flat_coin_orphan_sweep");
+  constexpr core::Nanos kBootNs = 1'798'196'400LL * 1'000'000'000LL;
+  AtomicFakeClock clock{kBootNs};
+  SimulatedHyperliquidVenue venue;
+  venue.account_value = "10000.0";
+  venue.mids["BTC"] = "60000.0";
+  venue.mids["ETH"] = "3000.0";
+  // Open ETH position + valid ETH stop, PLUS a stray BTC stop trigger order while BTC is flat!
+  venue.positions.push_back({"ETH", "0.2", "3000.0", "200.0", "0.0"});
+  venue.open_orders.push_back(
+      {"ETH", 5555, "0xethsl", "A", true, true, "Stop Market", "2900.0", "2850.0", "0.2"});
+  venue.open_orders.push_back(
+      {"BTC", 9999, "0xbtc_stray", "A", true, true, "Stop Market", "59000.0", "58410.0", "0.01"});
+
+  std::atomic<bool> stop_req{false};
+  std::atomic<bool> kill_req{false};
+  std::atomic<bool> ticked{false};
+
+  venue.ws_steps.push_back({
+      nullptr,
+      [&] { clock.advance(2'500'000'000LL); },
+      {WsPollResult::Status::Message,
+       R"({"channel":"allMids","data":{"mids":{"BTC":"60050.0"}}})", ""},
+  });
+
+  HyperliquidSessionCallbacks cbs;
+  cbs.on_telemetry = [&](const HyperliquidSessionSnapshot& s) {
+    if (s.ticks >= 1 && !ticked.exchange(true, std::memory_order_acq_rel)) {
+      clock.advance(2'500'000'000LL);
+    } else if (venue.clearinghouse_calls_atomic.load(std::memory_order_acquire) >= 2) {
+      stop_req.store(true, std::memory_order_release);
+    }
+  };
+
+  auto signer = HyperliquidSigner::from_hex_key(kTestPrivKey);
+  ASSERT_TRUE(signer.has_value());
+
+  auto scfg = make_test_session_cfg(db.path, /*use_ws=*/true);
+  scfg.assets = {"BTC", "ETH"};
+  scfg.reconcile_ms = 2000;
+
+  HyperliquidSession session(make_test_runtime_cfg(), scfg, std::move(*signer), venue, &venue,
+                             clock, std::move(cbs));
+  session.set_strategy_factory([](std::string_view, std::string_view, std::string_view asset) {
+    return std::make_unique<OneShotLongStrategy>(
+        std::string(asset), 1'000LL * core::kMicroPerUnit, 0, 10'000'000LL,
+        [](core::Price) { return false; });
+  });
+
+  const auto summary = session.run(stop_req, kill_req);
+  ASSERT_TRUE(summary.ok) << summary.error;
+  EXPECT_EQ(summary.orphan_orders_swept, 1);
+  ASSERT_EQ(venue.open_orders.size(), 1u);
+  EXPECT_EQ(venue.open_orders[0].coin, "ETH");
+  EXPECT_EQ(venue.open_orders[0].oid, 5555u);
 }
 
 }  // namespace

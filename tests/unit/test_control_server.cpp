@@ -403,4 +403,41 @@ TEST(ControlApiTest, ExposesRiskTelemetryJournalAndBacktestEndpoints) {
   std::filesystem::remove(tmp_db, ec);
 }
 
+TEST(ControlStaticAssetTest, ServesRealTerminalWebBundleOverLoopbackTcp) {
+  std::filesystem::path web_dir;
+  std::error_code ec;
+  for (const char* cand : {"adapters/control/web", "../adapters/control/web",
+                           "../../adapters/control/web", "../../../adapters/control/web"}) {
+    if (std::filesystem::is_regular_file(std::filesystem::path(cand) / "index.html", ec) && !ec) {
+      web_dir = std::filesystem::weakly_canonical(cand, ec);
+      break;
+    }
+  }
+  ASSERT_FALSE(web_dir.empty()) << "could not locate adapters/control/web directory";
+
+  SessionController ctrl(make_test_config(), /*allow_mainnet=*/false);
+  ctrl.set_web_root(web_dir);
+  LocalHttpServer server("127.0.0.1", 0, [&](const HttpRequest& req) {
+    return ctrl.handle_request(req, kDashboardHtml);
+  });
+  ASSERT_TRUE(server.start());
+  const std::uint16_t port = server.bound_port();
+
+  const std::string html = raw_tcp_get(port, "/");
+  const std::string css = raw_tcp_get(port, "/app.css");
+  const std::string app_js = raw_tcp_get(port, "/js/app.js");
+  const std::string feed_js = raw_tcp_get(port, "/js/feed.js");
+  const std::string mkt_js = raw_tcp_get(port, "/js/panels-market.js");
+  const std::string trav = raw_tcp_get(port, "/../../CMakeLists.txt");
+  server.stop();
+
+  EXPECT_NE(html.find("HTTP/1.1 200 OK"), std::string::npos);
+  EXPECT_NE(html.find("QuickTrade Terminal"), std::string::npos);
+  EXPECT_NE(css.find("text/css"), std::string::npos);
+  EXPECT_NE(app_js.find("application/javascript"), std::string::npos);
+  EXPECT_NE(feed_js.find("wss://api.hyperliquid.xyz/ws"), std::string::npos);
+  EXPECT_NE(mkt_js.find("initMarketPlane"), std::string::npos);
+  EXPECT_NE(trav.find("HTTP/1.1 403 Forbidden"), std::string::npos);
+}
+
 }  // namespace

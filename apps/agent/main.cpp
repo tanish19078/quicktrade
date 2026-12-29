@@ -38,6 +38,7 @@ void usage() {
       "  --serve                  Start local one-click web dashboard & JSON control plane\n"
       "  --port N                 Control plane HTTP port for --serve (default: 8080)\n"
       "  --bind IP                Bind address for --serve (default: 127.0.0.1)\n"
+      "  --web-dir PATH           Static terminal web assets directory for --serve\n"
       "  --ticks N                Synthetic ticks (default: 2000; 30s logical step)\n"
       "  --seed S                 Seed for synthetic market & simulator RNG\n"
       "  --strategy NAME          Built-in strategy (adaptive, range_mr, momentum, donchian, ma_cross)\n"
@@ -155,6 +156,7 @@ int main(int argc, char** argv) {
   bool allow_mainnet = false;
   std::string bind_addr = "127.0.0.1";
   std::uint16_t port = 8080;
+  std::string web_dir;
   int poll_ms = 2000;
   int max_polls = 0;
   int ws_seconds = 6;
@@ -181,6 +183,8 @@ int main(int argc, char** argv) {
       port = static_cast<std::uint16_t>(std::stoul(argv[++i]));
     } else if (a == "--bind" && i + 1 < argc) {
       bind_addr = argv[++i];
+    } else if (a == "--web-dir" && i + 1 < argc) {
+      web_dir = argv[++i];
     } else if (a == "--live-hl") {
       live_hl = true;
     } else if (a == "--hl-info-check") {
@@ -334,6 +338,7 @@ int main(int argc, char** argv) {
         .bind_addr = bind_addr,
         .port = port,
         .allow_mainnet = mainnet && allow_mainnet,
+        .web_dir = web_dir,
     };
     quicktrade::control::ControlRunner runner(std::move(cfg), std::move(cc));
     return runner.run();

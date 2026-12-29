@@ -14,6 +14,7 @@
 #include "quicktrade/config/config.h"
 #include "quicktrade/core/clock.h"
 #include "quicktrade/core/types.h"
+#include "quicktrade/risk/trailing_stop.h"
 #include "quicktrade/strategy/strategy.h"
 #include "quicktrade/venue/http_transport.h"
 #include "quicktrade/venue/hyperliquid_crypto.h"
@@ -55,9 +56,21 @@ struct HyperliquidSessionSnapshot {
   core::Money equity_micro{0};
   core::Money balance_micro{0};
   core::Money hwm_micro{0};
+  core::Money free_margin_micro{0};
+  core::Money exposure_notional_micro{0};
+  core::Money daily_headroom_micro{0};
+  core::Money overall_headroom_micro{0};
+  core::Money daily_limit_micro{0};
+  core::Money overall_limit_micro{0};
+  core::Money open_heat_micro{0};
+  core::Money open_heat_cap_micro{0};
+  int drawdown_throttle_bps{10000};
+  int consecutive_losses{0};
+  std::int64_t cooldown_remaining_s{0};
   core::Price primary_price_micro{0};
   std::map<std::string, core::Price> asset_prices_micro;
   std::vector<account::Position> open_positions;
+  std::vector<risk::TrailingStopTracker::TrackState> trailing_stops;
 };
 
 struct HyperliquidSessionSummary {

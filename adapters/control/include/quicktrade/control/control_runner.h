@@ -15,6 +15,7 @@ class ControlRunner {
     std::string bind_addr{"127.0.0.1"};
     std::uint16_t port{8080};
     bool allow_mainnet{false};
+    std::string web_dir;  // optional static terminal assets dir (auto-discovered if empty)
   };
 
   ControlRunner(config::RuntimeConfig cfg, Config rc);

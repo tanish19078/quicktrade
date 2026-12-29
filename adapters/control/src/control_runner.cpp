@@ -4,8 +4,10 @@
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <thread>
+#include <vector>
 
 #include "quicktrade/control/dashboard_html.h"
 #include "quicktrade/control/http_server.h"
@@ -28,6 +30,28 @@ bool env_truthy(const char* name) {
   return s == "1" || s == "true" || s == "TRUE" || s == "yes" || s == "YES";
 }
 
+std::filesystem::path discover_web_root(const std::string& explicit_dir) {
+  std::error_code ec;
+  if (!explicit_dir.empty()) {
+    std::filesystem::path p(explicit_dir);
+    if (std::filesystem::is_directory(p, ec)) {
+      return std::filesystem::weakly_canonical(p, ec);
+    }
+    return {};
+  }
+  const std::vector<std::filesystem::path> candidates = {
+      "adapters/control/web",
+      "../adapters/control/web",
+      "../../adapters/control/web",
+  };
+  for (const auto& c : candidates) {
+    if (std::filesystem::is_regular_file(c / "index.html", ec) && !ec) {
+      return std::filesystem::weakly_canonical(c, ec);
+    }
+  }
+  return {};
+}
+
 }  // namespace
 
 ControlRunner::ControlRunner(config::RuntimeConfig cfg, Config rc)
@@ -35,7 +59,11 @@ ControlRunner::ControlRunner(config::RuntimeConfig cfg, Config rc)
 
 int ControlRunner::run() {
   const bool allow_mainnet = rc_.allow_mainnet || env_truthy("QUICKTRADE_ALLOW_MAINNET");
+  const auto web_root = discover_web_root(rc_.web_dir);
   SessionController controller(cfg_, allow_mainnet);
+  if (!web_root.empty()) {
+    controller.set_web_root(web_root);
+  }
 
   LocalHttpServer server(rc_.bind_addr, rc_.port, [&](const HttpRequest& req) {
     return controller.handle_request(req, kDashboardHtml);
@@ -51,7 +79,8 @@ int ControlRunner::run() {
   std::signal(SIGTERM, handle_control_signal);
 
   std::cout << "--- quicktrade control plane ---\n"
-            << "dashboard: http://" << server.bind_addr() << ":" << server.bound_port() << "/\n"
+            << "terminal:  http://" << server.bind_addr() << ":" << server.bound_port() << "/\n"
+            << "web root:  " << (web_root.empty() ? "embedded fallback" : web_root.string()) << "\n"
             << "mainnet:   " << (allow_mainnet ? "UNLOCKED (explicit opt-in)" : "LOCKED (testnet-first)") << "\n"
             << "press Ctrl+C to stop cleanly.\n"
             << std::flush;

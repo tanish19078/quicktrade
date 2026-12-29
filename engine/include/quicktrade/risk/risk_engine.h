@@ -72,6 +72,10 @@ class RiskEngine {
   bool in_cooldown(core::Nanos now_ns) const noexcept {
     return cooldown_until_ns_ > 0 && now_ns < cooldown_until_ns_;
   }
+  std::int64_t cooldown_remaining_s(core::Nanos now_ns) const noexcept {
+    if (cooldown_until_ns_ <= 0 || now_ns >= cooldown_until_ns_) return 0;
+    return (cooldown_until_ns_ - now_ns + 999'999'999LL) / 1'000'000'000LL;
+  }
 
   schemas::v1::RiskDecisionV1 evaluate(const schemas::v1::IntentV1& intent);
 

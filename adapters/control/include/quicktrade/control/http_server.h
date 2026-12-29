@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -32,12 +33,21 @@ struct HttpReply {
   static HttpReply html(int code, std::string payload) {
     return {code, "text/html; charset=utf-8", std::move(payload)};
   }
+  static HttpReply asset(int code, std::string content_type, std::string payload) {
+    return {code, std::move(content_type), std::move(payload)};
+  }
   static HttpReply error(int code, std::string_view msg);
 };
 
 // Pure HTTP/1.1 request parser and response serializer (zero network I/O, unit-testable).
 std::optional<HttpRequest> parse_http_request(std::string_view raw);
 std::string serialize_http_reply(const HttpReply& reply);
+
+// Strict static asset loader confined to web_root.
+// Returns 200 with MIME type if file exists inside web_root, 403 on path traversal or
+// disallowed file extension, or std::nullopt if a safe path does not exist on disk.
+std::optional<HttpReply> serve_static_asset(const std::filesystem::path& web_root,
+                                            std::string_view req_path);
 
 // Minimal, zero-dependency, loopback-first HTTP/1.1 server for the local control plane.
 // Supports ephemeral port 0 (actual bound port available via bound_port()).

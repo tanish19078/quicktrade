@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <string>
@@ -47,14 +48,20 @@ class SessionController {
   void stop_session();
   void kill_and_flatten(std::string reason = "manual_halt");
 
+  void set_web_root(std::filesystem::path web_root) { web_root_ = std::move(web_root); }
+  const std::filesystem::path& web_root() const noexcept { return web_root_; }
+
   bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
   nlohmann::json status_json() const;
   std::string status_json_string() const;
   nlohmann::json strategies_json() const;
+  nlohmann::json journal_json(std::size_t limit = 80) const;
+  nlohmann::json run_backtest(const nlohmann::json& params) const;
   nlohmann::json run_quick_benchmark() const;
-  nlohmann::json run_hl_info_check() const;
+  nlohmann::json run_hl_info_check(bool mainnet = true) const;
 
-  // Dispatch an HTTP request against the control plane API + embedded dashboard HTML.
+  // Dispatch an HTTP request against the control plane API + static terminal web root
+  // (falling back to embedded dashboard_html when web_root is unset).
   HttpReply handle_request(const HttpRequest& req, std::string_view dashboard_html);
 
  private:
@@ -65,6 +72,11 @@ class SessionController {
     core::Price entry_micro{0};
     core::Price mark_micro{0};
     core::Money upnl_micro{0};
+    core::Price stop_micro{0};
+    core::Price best_mark_micro{0};
+    bool breakeven_armed{false};
+    std::uint64_t sl_oid{0};
+    core::Money open_heat_micro{0};
   };
 
   struct EquityPoint {
@@ -105,6 +117,17 @@ class SessionController {
     core::Money balance_micro{0};
     core::Money hwm_micro{0};
     core::Money max_dd_micro{0};
+    core::Money free_margin_micro{0};
+    core::Money exposure_notional_micro{0};
+    core::Money daily_headroom_micro{0};
+    core::Money overall_headroom_micro{0};
+    core::Money daily_limit_micro{0};
+    core::Money overall_limit_micro{0};
+    core::Money open_heat_micro{0};
+    core::Money open_heat_cap_micro{0};
+    int drawdown_throttle_bps{10000};
+    int consecutive_losses{0};
+    std::int64_t cooldown_remaining_s{0};
     core::Price last_price_micro{0};
     std::string error_msg;
     std::vector<PositionView> open_positions;
@@ -122,6 +145,7 @@ class SessionController {
 
   config::RuntimeConfig cfg_;
   bool allow_mainnet_{false};
+  std::filesystem::path web_root_;
 
   std::mutex lifecycle_mu_;
   std::thread worker_;

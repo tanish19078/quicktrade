@@ -173,6 +173,11 @@ HyperliquidSessionSummary HyperliquidSession::run(
   std::map<std::string, core::Price> latest_prices;
   core::Price last_primary_px = 0;
 
+  const account::ChallengeRules* rules_ptr = nullptr;
+  const risk::RiskEngine* engine_ptr = nullptr;
+  const risk::SizingPolicy* sizing_ptr = nullptr;
+  const risk::TrailingStopTracker* trail_ptr = nullptr;
+
   auto emit_telemetry = [&](std::uint64_t ticks_cnt, bool ws_up, std::uint64_t reconnects,
                             int orders_cnt, int fills_cnt, int amended_cnt,
                             const risk::KillSwitch* ks) {
@@ -191,10 +196,41 @@ HyperliquidSessionSummary HyperliquidSession::run(
     snap_out.equity_micro = asnap.equity;
     snap_out.balance_micro = asnap.balance;
     snap_out.hwm_micro = asnap.high_water_mark;
+    snap_out.free_margin_micro = asnap.free_margin;
+    snap_out.exposure_notional_micro = asnap.total_exposure_notional;
+    snap_out.open_heat_micro = asnap.total_open_risk_micro;
+    if (rules_ptr) {
+      snap_out.daily_limit_micro = rules_ptr->max_daily_loss_abs;
+      snap_out.overall_limit_micro = rules_ptr->max_overall_dd_abs;
+      snap_out.overall_headroom_micro = std::max<core::Money>(
+          asnap.equity - rules_ptr->dd_floor_from(asnap.high_water_mark), 0);
+      if (engine_ptr) {
+        snap_out.daily_headroom_micro = std::max<core::Money>(
+            asnap.equity - rules_ptr->daily_floor_from(engine_ptr->daily_snapshot()), 0);
+        snap_out.consecutive_losses = engine_ptr->consecutive_losses();
+        snap_out.cooldown_remaining_s = engine_ptr->cooldown_remaining_s(clock_.now_ns());
+      }
+      if (runtime_cfg_.limits.max_portfolio_open_risk_bps > 0) {
+        snap_out.open_heat_cap_micro = static_cast<core::Money>(
+            (static_cast<__int128>(snap_out.overall_headroom_micro) *
+             runtime_cfg_.limits.max_portfolio_open_risk_bps) /
+            10000);
+      }
+      if (sizing_ptr) {
+        snap_out.drawdown_throttle_bps = sizing_ptr->drawdown_throttle_scale_bps(
+            rules_ptr->max_overall_dd_abs, snap_out.overall_headroom_micro);
+      }
+    }
     snap_out.primary_price_micro =
         latest_prices.count(coins.front()) ? latest_prices[coins.front()] : last_primary_px;
     snap_out.asset_prices_micro = latest_prices;
     snap_out.open_positions = account.open_positions();
+    if (trail_ptr) {
+      snap_out.trailing_stops.reserve(trail_ptr->all().size());
+      for (const auto& [_, st] : trail_ptr->all()) {
+        snap_out.trailing_stops.push_back(st);
+      }
+    }
     callbacks_.on_telemetry(snap_out);
   };
 
@@ -257,6 +293,7 @@ HyperliquidSessionSummary HyperliquidSession::run(
   if (auto blob = journal.get_strategy_state("trailing_stops"); blob.has_value()) {
     (void)trail.deserialize_json(*blob);
   }
+  trail_ptr = &trail;
 
   std::unordered_set<std::string> live_order_ids;
   std::unordered_map<std::string, HlOpenOrder> live_stops_by_coin;
@@ -424,6 +461,9 @@ HyperliquidSessionSummary HyperliquidSession::run(
                             s.equity, s.high_water_mark, "daily_reset"});
   }
   engine.restore_loss_streak(wal_recovery.consecutive_losses, wal_recovery.last_loss_ns);
+  rules_ptr = &rules;
+  engine_ptr = &engine;
+  sizing_ptr = &sizing;
 
   // Map venue 128-bit hex cloids back to raw WAL ULIDs so OrderManager::reconcile_unresolved
   // (which remains venue-agnostic in quicktrade_core) can match live Hyperliquid orders.

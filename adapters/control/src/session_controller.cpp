@@ -1,8 +1,10 @@
 #include "quicktrade/control/session_controller.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <string>
@@ -88,6 +90,17 @@ SessionController::SessionController(config::RuntimeConfig cfg, bool allow_mainn
   tel_.equity_micro = cfg_.rules.initial_balance;
   tel_.balance_micro = cfg_.rules.initial_balance;
   tel_.hwm_micro = cfg_.rules.initial_balance;
+  tel_.free_margin_micro = cfg_.rules.initial_balance;
+  tel_.daily_limit_micro = cfg_.rules.max_daily_loss;
+  tel_.overall_limit_micro = cfg_.rules.max_overall_dd;
+  tel_.daily_headroom_micro = cfg_.rules.max_daily_loss;
+  tel_.overall_headroom_micro = cfg_.rules.max_overall_dd;
+  if (cfg_.limits.max_portfolio_open_risk_bps > 0) {
+    tel_.open_heat_cap_micro = static_cast<core::Money>(
+        (static_cast<__int128>(cfg_.rules.max_overall_dd) *
+         cfg_.limits.max_portfolio_open_risk_bps) /
+        10000);
+  }
   push_event_("info", "Control plane ready (loopback-only)");
 }
 
@@ -349,6 +362,20 @@ void SessionController::run_sim_loop_(StartSessionRequest req, std::string param
     const auto positions = account.open_positions();
     const core::Price primary_px =
         latest_prices.count(coins.front()) ? latest_prices[coins.front()] : last_px;
+    const core::Money overall_hr =
+        std::max<core::Money>(asnap.equity - rules.dd_floor_from(asnap.high_water_mark), 0);
+    const core::Money daily_hr =
+        std::max<core::Money>(asnap.equity - rules.daily_floor_from(engine.daily_snapshot()), 0);
+    const core::Money heat_cap =
+        cfg_.limits.max_portfolio_open_risk_bps > 0
+            ? static_cast<core::Money>(
+                  (static_cast<__int128>(overall_hr) * cfg_.limits.max_portfolio_open_risk_bps) /
+                  10000)
+            : 0;
+    const int throttle_bps =
+        sizing.drawdown_throttle_scale_bps(rules.max_overall_dd_abs, overall_hr);
+    const core::Nanos now_ns = clock.now_ns();
+
     std::lock_guard<std::mutex> sl(state_mu_);
     tel_.app_state = app::to_string(sm.state());
     tel_.kill_switch_armed = kill.armed();
@@ -364,12 +391,27 @@ void SessionController::run_sim_loop_(StartSessionRequest req, std::string param
     tel_.balance_micro = asnap.balance;
     tel_.hwm_micro = asnap.high_water_mark;
     tel_.max_dd_micro = simulator.max_drawdown();
+    tel_.free_margin_micro = asnap.free_margin;
+    tel_.exposure_notional_micro = asnap.total_exposure_notional;
+    tel_.daily_limit_micro = rules.max_daily_loss_abs;
+    tel_.overall_limit_micro = rules.max_overall_dd_abs;
+    tel_.daily_headroom_micro = daily_hr;
+    tel_.overall_headroom_micro = overall_hr;
+    tel_.open_heat_micro = asnap.total_open_risk_micro;
+    tel_.open_heat_cap_micro = heat_cap;
+    tel_.drawdown_throttle_bps = throttle_bps;
+    tel_.consecutive_losses = engine.consecutive_losses();
+    tel_.cooldown_remaining_s = engine.cooldown_remaining_s(now_ns);
     tel_.last_price_micro = primary_px;
     tel_.asset_prices_micro = latest_prices;
     tel_.open_positions.clear();
     for (const auto& p : positions) {
+      const bool be_armed =
+          p.stop_price > 0 && ((p.side == core::PositionSide::Long && p.stop_price >= p.entry_price) ||
+                               (p.side == core::PositionSide::Short && p.stop_price <= p.entry_price));
       tel_.open_positions.push_back({p.asset.base, std::string(core::to_string(p.side)),
-                                     p.quantity, p.entry_price, p.mark_price, p.unrealized_pnl});
+                                     p.quantity, p.entry_price, p.mark_price, p.unrealized_pnl,
+                                     p.stop_price, 0, be_armed, 0, p.open_heat_micro()});
     }
     record_equity_point_(idx, asnap.equity, primary_px);
     ++telemetry_version_;
@@ -535,12 +577,38 @@ void SessionController::run_hl_loop_(StartSessionRequest req,
       tel_.balance_micro = s.balance_micro;
       tel_.hwm_micro = s.hwm_micro;
       tel_.max_dd_micro = std::max(tel_.max_dd_micro, s.hwm_micro - s.equity_micro);
+      tel_.free_margin_micro = s.free_margin_micro;
+      tel_.exposure_notional_micro = s.exposure_notional_micro;
+      tel_.daily_limit_micro = s.daily_limit_micro;
+      tel_.overall_limit_micro = s.overall_limit_micro;
+      tel_.daily_headroom_micro = s.daily_headroom_micro;
+      tel_.overall_headroom_micro = s.overall_headroom_micro;
+      tel_.open_heat_micro = s.open_heat_micro;
+      tel_.open_heat_cap_micro = s.open_heat_cap_micro;
+      tel_.drawdown_throttle_bps = s.drawdown_throttle_bps;
+      tel_.consecutive_losses = s.consecutive_losses;
+      tel_.cooldown_remaining_s = s.cooldown_remaining_s;
       tel_.last_price_micro = s.primary_price_micro;
       tel_.asset_prices_micro = s.asset_prices_micro;
+      std::unordered_map<std::string, const risk::TrailingStopTracker::TrackState*> trail_map;
+      for (const auto& ts : s.trailing_stops) {
+        trail_map.emplace(ts.asset_base, &ts);
+      }
       tel_.open_positions.clear();
       for (const auto& p : s.open_positions) {
+        core::Price stop_px = p.stop_price;
+        core::Price best_mk = 0;
+        bool be_armed = false;
+        std::uint64_t sl_oid = 0;
+        if (const auto tit = trail_map.find(p.asset.base); tit != trail_map.end()) {
+          if (tit->second->current_stop_micro > 0) stop_px = tit->second->current_stop_micro;
+          best_mk = tit->second->best_mark_micro;
+          be_armed = tit->second->breakeven_armed;
+          sl_oid = tit->second->sl_oid;
+        }
         tel_.open_positions.push_back({p.asset.base, std::string(core::to_string(p.side)),
-                                       p.quantity, p.entry_price, p.mark_price, p.unrealized_pnl});
+                                       p.quantity, p.entry_price, p.mark_price, p.unrealized_pnl,
+                                       stop_px, best_mk, be_armed, sl_oid, p.open_heat_micro()});
       }
       if (s.equity_micro > 0 || s.primary_price_micro > 0) {
         record_equity_point_(s.ticks, s.equity_micro, s.primary_price_micro);
@@ -582,6 +650,11 @@ nlohmann::json SessionController::build_status_json_locked_(bool is_running) con
         {"entry_usd", micro_to_usd(p.entry_micro)},
         {"mark_usd", micro_to_usd(p.mark_micro)},
         {"upnl_usd", micro_to_usd(p.upnl_micro)},
+        {"stop_usd", micro_to_usd(p.stop_micro)},
+        {"best_mark_usd", micro_to_usd(p.best_mark_micro)},
+        {"breakeven_armed", p.breakeven_armed},
+        {"sl_oid", p.sl_oid},
+        {"open_heat_usd", micro_to_usd(p.open_heat_micro)},
     });
   }
   nlohmann::json hist = nlohmann::json::array();
@@ -626,6 +699,19 @@ nlohmann::json SessionController::build_status_json_locked_(bool is_running) con
       {"hwm_usd", micro_to_usd(tel_.hwm_micro)},
       {"max_dd_usd", micro_to_usd(tel_.max_dd_micro)},
       {"net_pnl_usd", micro_to_usd(tel_.equity_micro - tel_.initial_equity_micro)},
+      {"free_margin_usd", micro_to_usd(tel_.free_margin_micro)},
+      {"exposure_notional_usd", micro_to_usd(tel_.exposure_notional_micro)},
+      {"daily_headroom_usd", micro_to_usd(tel_.daily_headroom_micro)},
+      {"overall_headroom_usd", micro_to_usd(tel_.overall_headroom_micro)},
+      {"daily_limit_usd", micro_to_usd(tel_.daily_limit_micro)},
+      {"overall_limit_usd", micro_to_usd(tel_.overall_limit_micro)},
+      {"floating_loss_trip_bps", cfg_.limits.floating_loss_trip_bps},
+      {"daily_loss_trip_bps", cfg_.limits.daily_loss_trip_bps},
+      {"open_heat_usd", micro_to_usd(tel_.open_heat_micro)},
+      {"open_heat_cap_usd", micro_to_usd(tel_.open_heat_cap_micro)},
+      {"drawdown_throttle_bps", tel_.drawdown_throttle_bps},
+      {"consecutive_losses", tel_.consecutive_losses},
+      {"cooldown_remaining_s", tel_.cooldown_remaining_s},
       {"last_price_usd", micro_to_usd(tel_.last_price_micro)},
       {"error", tel_.error_msg},
       {"open_positions", std::move(pos_arr)},
@@ -666,6 +752,252 @@ nlohmann::json SessionController::strategies_json() const {
       {"hyperliquid_compiled", hl_compiled},
       {"hyperliquid_key_configured", !env_or_empty("HYPERLIQUID_PRIVATE_KEY").empty()},
       {"mainnet_allowed", allow_mainnet_},
+      {"rules",
+       {
+           {"initial_balance_usd", micro_to_usd(cfg_.rules.initial_balance)},
+           {"profit_target_usd", micro_to_usd(cfg_.rules.profit_target)},
+           {"max_overall_dd_usd", micro_to_usd(cfg_.rules.max_overall_dd)},
+           {"max_daily_loss_usd", micro_to_usd(cfg_.rules.max_daily_loss)},
+       }},
+      {"limits",
+       {
+           {"max_risk_per_trade_bps", cfg_.limits.max_risk_per_trade_bps},
+           {"max_daily_headroom_use_bps", cfg_.limits.max_daily_headroom_use_bps},
+           {"max_overall_headroom_use_bps", cfg_.limits.max_overall_headroom_use_bps},
+           {"floating_loss_trip_bps", cfg_.limits.floating_loss_trip_bps},
+           {"daily_loss_trip_bps", cfg_.limits.daily_loss_trip_bps},
+           {"max_leverage_btc_eth", cfg_.limits.max_leverage_btc_eth},
+           {"max_leverage_other_crypto", cfg_.limits.max_leverage_other_crypto},
+           {"round_trip_cost_bps", cfg_.limits.round_trip_cost_bps},
+           {"breakeven_trigger_r_bps", cfg_.limits.breakeven_trigger_r_bps},
+           {"trail_distance_r_bps", cfg_.limits.trail_distance_r_bps},
+           {"drawdown_throttle_start_bps", cfg_.limits.drawdown_throttle_start_bps},
+           {"drawdown_min_scale_bps", cfg_.limits.drawdown_min_scale_bps},
+           {"max_open_positions", cfg_.limits.max_open_positions},
+           {"max_portfolio_open_risk_bps", cfg_.limits.max_portfolio_open_risk_bps},
+           {"loss_streak_trigger", cfg_.limits.loss_streak_trigger},
+           {"loss_streak_cooldown_s", cfg_.limits.loss_streak_cooldown_s},
+           {"funding_interval_s", cfg_.limits.funding_interval_s},
+           {"funding_rate_ppm", cfg_.limits.funding_rate_ppm},
+       }},
+  };
+}
+
+nlohmann::json SessionController::journal_json(std::size_t limit) const {
+  const std::size_t clamped_limit = std::clamp<std::size_t>(limit, 1, 200);
+  const std::string& path = cfg_.paths.journal_path;
+  std::error_code ec;
+  if (path.empty() || path == ":memory:" || !std::filesystem::exists(path, ec) || ec) {
+    return {
+        {"ok", true},
+        {"exists", false},
+        {"path", path},
+        {"recovery",
+         {
+             {"max_hwm_usd", 0.0},
+             {"daily_reset_today", false},
+             {"last_daily_reset_usd", 0.0},
+             {"unresolved_intents", 0},
+             {"total_trades", 0},
+             {"wins", 0},
+             {"losses", 0},
+             {"consecutive_losses", 0},
+             {"realized_pnl_usd", 0.0},
+             {"fees_usd", 0.0},
+             {"kill_switch_trips", 0},
+             {"reconcile_divergences", 0},
+         }},
+        {"trailing_stops", nlohmann::json::array()},
+        {"events", nlohmann::json::array()},
+    };
+  }
+
+  try {
+    core::SystemClock wall;
+    const core::Nanos now_ns = wall.now_ns();
+    persist::Journal journal(path);
+    const auto rec = journal.reconstruct_state(now_ns);
+    risk::TrailingStopTracker trail;
+    if (auto blob = journal.get_strategy_state("trailing_stops"); blob.has_value()) {
+      (void)trail.deserialize_json(*blob);
+    }
+    nlohmann::json tracked = nlohmann::json::array();
+    for (const auto& [_, st] : trail.all()) {
+      tracked.push_back({
+          {"asset", st.asset_base},
+          {"side", st.side == core::PositionSide::Long ? "long" : "short"},
+          {"qty", core::format_qty_nano(st.quantity_nano)},
+          {"entry_usd", micro_to_usd(st.entry_price_micro)},
+          {"stop_usd", micro_to_usd(st.current_stop_micro)},
+          {"best_mark_usd", micro_to_usd(st.best_mark_micro)},
+          {"breakeven_armed", st.breakeven_armed},
+          {"sl_oid", st.sl_oid},
+      });
+    }
+    nlohmann::json events = nlohmann::json::array();
+    for (const auto& ev : journal.tail(clamped_limit)) {
+      events.push_back({
+          {"id", ev.id},
+          {"ts_s", ev.at_ns / 1'000'000'000LL},
+          {"kind", ev.kind},
+          {"payload", ev.payload},
+      });
+    }
+    return {
+        {"ok", true},
+        {"exists", true},
+        {"path", path},
+        {"recovery",
+         {
+             {"max_hwm_usd", micro_to_usd(rec.max_hwm_micro)},
+             {"daily_reset_today", rec.daily_reset_matches_utc_day(now_ns)},
+             {"last_daily_reset_usd",
+              rec.last_daily_reset.has_value() ? micro_to_usd(rec.last_daily_reset->equity) : 0.0},
+             {"unresolved_intents", rec.unresolved_intents.size()},
+             {"total_trades", rec.total_trades},
+             {"wins", rec.wins},
+             {"losses", rec.losses},
+             {"consecutive_losses", rec.consecutive_losses},
+             {"realized_pnl_usd", micro_to_usd(rec.total_realized_pnl_micro)},
+             {"fees_usd", micro_to_usd(rec.total_fees_micro)},
+             {"kill_switch_trips", rec.kill_switch_trips},
+             {"reconcile_divergences", rec.reconcile_divergences},
+         }},
+        {"trailing_stops", std::move(tracked)},
+        {"events", std::move(events)},
+    };
+  } catch (const std::exception& e) {
+    return {{"ok", false}, {"error", std::string("journal read failed: ") + e.what()}};
+  }
+}
+
+nlohmann::json SessionController::run_backtest(const nlohmann::json& params) const {
+  using Clock = std::chrono::steady_clock;
+  const auto t0 = Clock::now();
+
+  const std::string strategy_req = params.value("strategy", std::string("all"));
+  const int ticks_n = std::clamp(params.value("ticks", 2000), 400, 20000);
+  const int wf_folds = std::clamp(params.value("walk_forward", 4), 1, 8);
+  const int funding_ppm =
+      std::clamp(params.value("funding_ppm", cfg_.limits.funding_rate_ppm), -500, 500);
+  const std::uint64_t seed = params.value("seed", static_cast<std::uint64_t>(7));
+
+  StartSessionRequest asset_helper;
+  asset_helper.asset = params.value("asset", std::string("BTC"));
+  if (params.contains("assets")) {
+    if (params["assets"].is_string()) {
+      asset_helper.asset = params["assets"].get<std::string>();
+    } else if (params["assets"].is_array()) {
+      for (const auto& item : params["assets"]) {
+        if (item.is_string()) asset_helper.assets.push_back(item.get<std::string>());
+      }
+    }
+  }
+  const auto coins = resolve_assets(asset_helper);
+
+  std::vector<std::pair<std::string, std::string>> targets;
+  if (strategy_req == "all") {
+    for (const auto& s : cfg_.strategies) {
+      targets.emplace_back(s.name, s.params_path);
+    }
+    if (targets.empty()) {
+      targets.emplace_back("adaptive", "");
+    }
+  } else {
+    const std::string pp = resolve_params_path_(strategy_req);
+    auto probe = strategy::load_strategy(strategy_req, pp);
+    if (!probe) {
+      return {{"ok", false}, {"error", "unknown or invalid strategy: " + strategy_req}};
+    }
+    targets.emplace_back(strategy_req, pp);
+  }
+
+  auto ticks = (coins.size() > 1)
+                   ? app::SimRunner::make_multi_asset_ticks(ticks_n, seed, coins)
+                   : app::SimRunner::make_synthetic_ticks(ticks_n, seed);
+
+  nlohmann::json rows = nlohmann::json::array();
+  for (const auto& [sname, spath] : targets) {
+    app::SimRunner::Config rcfg;
+    rcfg.strategy_name = sname;
+    rcfg.params_path = spath;
+    rcfg.journal_path = ":memory:";
+    rcfg.assets = coins;
+    rcfg.funding_rate_ppm = funding_ppm;
+    rcfg.close_at_end = true;
+    rcfg.parallel_walk_forward = true;
+
+    app::SimRunner runner(cfg_, rcfg);
+    bool ok = true;
+    const auto sum = runner.run_ticks(ticks, &ok);
+
+    nlohmann::json row = {
+        {"strategy", sum.strategy.empty() ? sname : sum.strategy},
+        {"ok", ok},
+        {"ticks", sum.ticks},
+        {"net_pnl_usd", micro_to_usd(sum.net_pnl_micro())},
+        {"net_return_pct", sum.net_return_pct()},
+        {"max_dd_usd", micro_to_usd(sum.max_drawdown_micro)},
+        {"max_dd_pct", sum.max_drawdown_pct()},
+        {"sharpe", sum.sharpe_per_trade()},
+        {"sortino", sum.sortino_per_trade()},
+        {"profit_factor", sum.profit_factor()},
+        {"win_rate_pct", sum.win_rate() * 100.0},
+        {"trades", sum.closes},
+        {"wins", sum.wins},
+        {"losses", sum.losses},
+        {"breakeven_moves", sum.breakeven_moves},
+        {"trail_updates", sum.trail_updates},
+        {"fees_usd", micro_to_usd(sum.total_fees_micro)},
+        {"funding_usd", micro_to_usd(sum.total_funding_micro)},
+        {"halted", sum.kill_switch_tripped},
+        {"final_state", sum.final_state},
+    };
+
+    if (wf_folds >= 2) {
+      bool wf_ok = true;
+      const auto wf = runner.run_walk_forward(ticks, wf_folds, &wf_ok);
+      nlohmann::json folds_arr = nlohmann::json::array();
+      for (std::size_t fi = 0; fi < wf.folds.size(); ++fi) {
+        const auto& f = wf.folds[fi];
+        folds_arr.push_back({
+            {"fold", fi + 1},
+            {"net_pnl_usd", micro_to_usd(f.net_pnl_micro())},
+            {"max_dd_usd", micro_to_usd(f.max_drawdown_micro)},
+            {"trades", f.closes},
+            {"win_rate_pct", f.win_rate() * 100.0},
+            {"profit_factor", f.profit_factor()},
+            {"halted", f.kill_switch_tripped},
+        });
+      }
+      row["walk_forward"] = {
+          {"folds_requested", wf.folds_requested},
+          {"folds_survived", wf.folds_survived},
+          {"profitable_folds", wf.profitable_folds},
+          {"survival_rate_pct", wf.survival_rate() * 100.0},
+          {"consistency_rate_pct", wf.consistency_rate() * 100.0},
+          {"total_net_pnl_usd", micro_to_usd(wf.total_net_pnl_micro)},
+          {"worst_fold_dd_usd", micro_to_usd(wf.worst_fold_dd_micro)},
+          {"avg_profit_factor", wf.avg_profit_factor},
+          {"folds", std::move(folds_arr)},
+      };
+    }
+    rows.push_back(std::move(row));
+  }
+
+  const double elapsed_ms =
+      static_cast<double>(
+          std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count()) /
+      1000.0;
+  return {
+      {"ok", true},
+      {"elapsed_ms", elapsed_ms},
+      {"assets", coins},
+      {"ticks", ticks.size()},
+      {"walk_forward", wf_folds},
+      {"funding_ppm", funding_ppm},
+      {"seed", seed},
+      {"results", std::move(rows)},
   };
 }
 
@@ -699,10 +1031,10 @@ nlohmann::json SessionController::run_quick_benchmark() const {
   return {{"ok", true}, {"results", std::move(rows)}};
 }
 
-nlohmann::json SessionController::run_hl_info_check() const {
+nlohmann::json SessionController::run_hl_info_check(bool mainnet) const {
 #ifdef QUICKTRADE_HAS_HYPERLIQUID
   venue::CurlHttpTransport http;
-  auto info = venue::HyperliquidExecutor::fetch_public_market_info(http, /*mainnet=*/false);
+  auto info = venue::HyperliquidExecutor::fetch_public_market_info(http, mainnet);
   if (!info.has_value()) {
     return {{"ok", false}, {"error", info.error().message}};
   }
@@ -722,34 +1054,65 @@ nlohmann::json SessionController::run_hl_info_check() const {
   }
   return {
       {"ok", true},
-      {"network", "TESTNET"},
+      {"network", mainnet ? "MAINNET" : "TESTNET"},
       {"endpoint", info->base_url + "/info"},
       {"universe_assets", info->meta.size()},
       {"live_mids", info->mids.size()},
       {"coins", std::move(coins)},
   };
 #else
+  (void)mainnet;
   return {{"ok", false}, {"error", "Hyperliquid support not compiled"}};
 #endif
 }
 
 HttpReply SessionController::handle_request(const HttpRequest& req,
                                             std::string_view dashboard_html) {
-  if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
-    return HttpReply::html(200, std::string(dashboard_html));
-  }
   if (req.method == "GET" && req.path == "/api/status") {
     return HttpReply::json(200, status_json_string());
   }
   if (req.method == "GET" && req.path == "/api/strategies") {
     return HttpReply::json(200, strategies_json().dump());
   }
+  if (req.method == "GET" && req.path == "/api/journal") {
+    std::size_t limit = 80;
+    if (const auto pos = req.query.find("limit="); pos != std::string::npos) {
+      std::size_t val = 0;
+      for (std::size_t i = pos + 6; i < req.query.size() && req.query[i] != '&'; ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(req.query[i]))) break;
+        val = val * 10 + static_cast<std::size_t>(req.query[i] - '0');
+        if (val >= 200) {
+          val = 200;
+          break;
+        }
+      }
+      if (val > 0) limit = val;
+    }
+    auto res = journal_json(limit);
+    return HttpReply::json(res.value("ok", false) ? 200 : 500, res.dump());
+  }
   if (req.method == "GET" && req.path == "/api/hl-check") {
-    auto res = run_hl_info_check();
+    const bool use_mainnet = (req.query.find("network=testnet") == std::string::npos);
+    auto res = run_hl_info_check(use_mainnet);
     return HttpReply::json(res.value("ok", false) ? 200 : 502, res.dump());
   }
   if (req.method == "POST" && req.path == "/api/bench") {
     return HttpReply::json(200, run_quick_benchmark().dump());
+  }
+  if (req.method == "POST" && req.path == "/api/backtest") {
+    nlohmann::json params = nlohmann::json::object();
+    if (!req.body.empty()) {
+      try {
+        params = nlohmann::json::parse(req.body);
+        if (!params.is_object()) {
+          return HttpReply::error(400, "backtest body must be a JSON object");
+        }
+      } catch (const std::exception& e) {
+        return HttpReply::error(400, std::string("invalid JSON body: ") + e.what());
+      }
+    }
+    auto res = run_backtest(params);
+    return HttpReply::json(res.value("ok", false) ? 200 : 400, res.dump());
   }
   if (req.method == "POST" && req.path == "/api/start") {
     StartSessionRequest sreq;
@@ -788,6 +1151,16 @@ HttpReply SessionController::handle_request(const HttpRequest& req,
   if (req.method == "POST" && req.path == "/api/kill") {
     kill_and_flatten("ui_emergency_kill");
     return HttpReply::json(200, status_json_string());
+  }
+  if (req.method == "GET" && req.path.rfind("/api/", 0) != 0) {
+    if (!web_root_.empty()) {
+      if (auto asset = serve_static_asset(web_root_, req.path); asset.has_value()) {
+        return std::move(*asset);
+      }
+    }
+    if (req.path == "/" || req.path == "/index.html") {
+      return HttpReply::html(200, std::string(dashboard_html));
+    }
   }
   return HttpReply::error(404, "route not found: " + req.path);
 }

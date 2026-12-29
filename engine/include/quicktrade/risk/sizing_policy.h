@@ -28,6 +28,10 @@ class SizingPolicy {
                        core::Money daily_headroom,
                        core::Money overall_headroom) const;
 
+  // Return the current drawdown throttle scale factor in bps [drawdown_min_scale_bps, 10000].
+  int drawdown_throttle_scale_bps(core::Money max_overall_dd,
+                                  core::Money overall_headroom) const noexcept;
+
   // Smoothly scale down per-trade risk budget as drawdown consumed progresses
   // from drawdown_throttle_start_bps to 10000 bps (100% of max_overall_dd).
   core::Money apply_drawdown_throttle(core::Money base_risk,

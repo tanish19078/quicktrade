@@ -16,6 +16,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 
@@ -23,6 +25,7 @@
 #include "quicktrade/control/dashboard_html.h"
 #include "quicktrade/control/http_server.h"
 #include "quicktrade/control/session_controller.h"
+#include "quicktrade/persist/journal.h"
 
 namespace {
 
@@ -275,6 +278,129 @@ TEST(ControlServerTest, ConcurrentRequestsDoNotBlockEmergencyKill) {
   EXPECT_NE(slow_resp.find(R"("route":"slow")"), std::string::npos);
   EXPECT_LT(kill_ms, 150) << "emergency kill must not be blocked by slow requests (" << kill_ms
                           << " ms)";
+}
+
+TEST(ControlStaticAssetTest, ServesValidAssetsAndBlocksTraversalAndDisallowedTypes) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "quicktrade_test_web_assets_unit";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir / "js", ec);
+  {
+    std::ofstream f(tmp_dir / "index.html");
+    f << "<!doctype html><title>QT Terminal</title>";
+  }
+  {
+    std::ofstream f(tmp_dir / "app.css");
+    f << "body{background:#000;}";
+  }
+  {
+    std::ofstream f(tmp_dir / "js" / "app.js");
+    f << "export const ok = true;";
+  }
+  {
+    std::ofstream f(tmp_dir / "secret.env");
+    f << "HYPERLIQUID_PRIVATE_KEY=deadbeef";
+  }
+
+  // Valid assets resolve with strict MIME types.
+  auto r_root = serve_static_asset(tmp_dir, "/");
+  ASSERT_TRUE(r_root.has_value());
+  EXPECT_EQ(r_root->status, 200);
+  EXPECT_NE(r_root->content_type.find("text/html"), std::string::npos);
+  EXPECT_NE(r_root->body.find("QT Terminal"), std::string::npos);
+
+  auto r_css = serve_static_asset(tmp_dir, "/app.css");
+  ASSERT_TRUE(r_css.has_value());
+  EXPECT_EQ(r_css->status, 200);
+  EXPECT_NE(r_css->content_type.find("text/css"), std::string::npos);
+
+  auto r_js = serve_static_asset(tmp_dir, "/js/app.js");
+  ASSERT_TRUE(r_js.has_value());
+  EXPECT_EQ(r_js->status, 200);
+  EXPECT_NE(r_js->content_type.find("application/javascript"), std::string::npos);
+
+  // Non-existent safe file returns nullopt (so router returns 404).
+  auto r_missing = serve_static_asset(tmp_dir, "/js/missing.js");
+  EXPECT_FALSE(r_missing.has_value());
+
+  // Path traversal, encoded traversal, backslashes, and disallowed extensions -> 403.
+  for (const char* bad : {"/../secret.txt", "/js/../../etc/passwd", "/%2e%2e/app.css",
+                          "/js\\app.js", "/secret.env", "/C:/Windows/win.ini"}) {
+    auto r_bad = serve_static_asset(tmp_dir, bad);
+    ASSERT_TRUE(r_bad.has_value()) << "expected 403 for " << bad;
+    EXPECT_EQ(r_bad->status, 403) << "expected 403 for " << bad;
+  }
+
+  // SessionController serves web_root when configured and falls back cleanly on missing route.
+  SessionController ctrl(make_test_config(), /*allow_mainnet=*/false);
+  ctrl.set_web_root(tmp_dir);
+  const auto served_root = ctrl.handle_request({"GET", "/", "", ""}, kDashboardHtml);
+  EXPECT_EQ(served_root.status, 200);
+  EXPECT_NE(served_root.body.find("QT Terminal"), std::string::npos);
+  const auto served_bad = ctrl.handle_request({"GET", "/../secret.env", "", ""}, kDashboardHtml);
+  EXPECT_EQ(served_bad.status, 403);
+
+  std::filesystem::remove_all(tmp_dir, ec);
+}
+
+TEST(ControlApiTest, ExposesRiskTelemetryJournalAndBacktestEndpoints) {
+  const auto tmp_db =
+      std::filesystem::temp_directory_path() / "quicktrade_test_control_journal.db";
+  std::error_code ec;
+  std::filesystem::remove(tmp_db, ec);
+  {
+    persist::Journal j(tmp_db.string());
+    j.write_snapshot({1'700'000'000'000'000'000LL, core::usdc(5050), 0, 0, core::usdc(5050),
+                      core::usdc(5100), "checkpoint"});
+    j.write_event(1'700'000'001'000'000'000LL, "order_submitted", R"({"asset":"BTC"})");
+  }
+
+  auto cfg = make_test_config();
+  cfg.paths.journal_path = tmp_db.string();
+  cfg.limits.max_portfolio_open_risk_bps = 2000;
+  cfg.limits.drawdown_throttle_start_bps = 3000;
+  cfg.limits.drawdown_min_scale_bps = 2500;
+
+  SessionController ctrl(cfg, /*allow_mainnet=*/false);
+
+  // Extended /api/status risk fields + /api/strategies rules/limits.
+  const auto st = ctrl.status_json();
+  EXPECT_DOUBLE_EQ(st["daily_limit_usd"].get<double>(), 200.0);
+  EXPECT_DOUBLE_EQ(st["overall_limit_usd"].get<double>(), 300.0);
+  EXPECT_DOUBLE_EQ(st["open_heat_cap_usd"].get<double>(), 60.0);
+  EXPECT_EQ(st["drawdown_throttle_bps"].get<int>(), 10000);
+
+  const auto sj = ctrl.strategies_json();
+  EXPECT_DOUBLE_EQ(sj["rules"]["max_overall_dd_usd"].get<double>(), 300.0);
+  EXPECT_EQ(sj["limits"]["max_portfolio_open_risk_bps"].get<int>(), 2000);
+
+  // GET /api/journal reads WAL recovery + tail events cleanly.
+  const auto jrep = ctrl.handle_request({"GET", "/api/journal", "limit=20", ""}, kDashboardHtml);
+  ASSERT_EQ(jrep.status, 200);
+  const auto jj = nlohmann::json::parse(jrep.body);
+  EXPECT_TRUE(jj["ok"].get<bool>());
+  EXPECT_TRUE(jj["exists"].get<bool>());
+  EXPECT_DOUBLE_EQ(jj["recovery"]["max_hwm_usd"].get<double>(), 5100.0);
+  ASSERT_FALSE(jj["events"].empty());
+
+  // POST /api/backtest runs parallel walk-forward comparison.
+  const auto btrep = ctrl.handle_request(
+      {"POST", "/api/backtest", "",
+       R"({"strategy":"all","assets":"BTC","ticks":600,"walk_forward":2,"funding_ppm":13,"seed":7})"},
+      kDashboardHtml);
+  ASSERT_EQ(btrep.status, 200);
+  const auto btj = nlohmann::json::parse(btrep.body);
+  EXPECT_TRUE(btj["ok"].get<bool>());
+  ASSERT_EQ(btj["results"].size(), 2u);
+  EXPECT_EQ(btj["results"][0]["walk_forward"]["folds"].size(), 2u);
+
+  // Invalid backtest strategy returns 400.
+  const auto bad_bt = ctrl.handle_request(
+      {"POST", "/api/backtest", "", R"({"strategy":"nonexistent"})"}, kDashboardHtml);
+  EXPECT_EQ(bad_bt.status, 400);
+
+  std::filesystem::remove(tmp_db, ec);
 }
 
 }  // namespace

@@ -20,13 +20,46 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <mutex>
 
 namespace quicktrade::control {
 
 namespace {
 
-constexpr std::size_t kMaxRequestBytes = 256 * 1024;  // 256 KiB safety cap
+constexpr std::size_t kMaxRequestBytes = 256 * 1024;       // 256 KiB safety cap
+constexpr std::size_t kMaxStaticAssetBytes = 4 * 1024 * 1024;  // 4 MiB static asset cap
+
+bool contains_ci(std::string_view haystack, std::string_view needle) {
+  if (needle.empty() || haystack.size() < needle.size()) return false;
+  for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+    bool match = true;
+    for (std::size_t j = 0; j < needle.size(); ++j) {
+      if (std::tolower(static_cast<unsigned char>(haystack[i + j])) !=
+          std::tolower(static_cast<unsigned char>(needle[j]))) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return true;
+  }
+  return false;
+}
+
+std::optional<std::string> mime_type_for_extension(std::string ext) {
+  for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (ext == ".html" || ext == ".htm") return "text/html; charset=utf-8";
+  if (ext == ".css") return "text/css; charset=utf-8";
+  if (ext == ".js" || ext == ".mjs") return "application/javascript; charset=utf-8";
+  if (ext == ".json") return "application/json; charset=utf-8";
+  if (ext == ".svg") return "image/svg+xml";
+  if (ext == ".png") return "image/png";
+  if (ext == ".ico") return "image/x-icon";
+  if (ext == ".woff2") return "font/woff2";
+  if (ext == ".txt") return "text/plain; charset=utf-8";
+  return std::nullopt;
+}
 
 #ifdef _WIN32
 using NativeSocket = SOCKET;
@@ -168,9 +201,98 @@ std::string serialize_http_reply(const HttpReply& reply) {
   out += "\r\nContent-Length: ";
   out += std::to_string(reply.body.size());
   out += "\r\nCache-Control: no-store";
+  out += "\r\nX-Content-Type-Options: nosniff";
   out += "\r\nConnection: close\r\n\r\n";
   out += reply.body;
   return out;
+}
+
+std::optional<HttpReply> serve_static_asset(const std::filesystem::path& web_root,
+                                            std::string_view req_path) {
+  if (web_root.empty()) return std::nullopt;
+
+  // Reject control characters, NUL bytes, backslashes, drive prefixes, and encoded traversal.
+  for (char c : req_path) {
+    const unsigned char uc = static_cast<unsigned char>(c);
+    if (uc < 0x20 || uc == 0x7f || c == '\\' || c == ':') {
+      return HttpReply::error(403, "forbidden asset path");
+    }
+  }
+  if (req_path.empty() || req_path.front() != '/' ||
+      req_path.find("..") != std::string_view::npos ||
+      contains_ci(req_path, "%2e") || contains_ci(req_path, "%2f") ||
+      contains_ci(req_path, "%5c") || contains_ci(req_path, "%00")) {
+    return HttpReply::error(403, "forbidden asset path");
+  }
+
+  std::string_view rel_sv = (req_path == "/") ? std::string_view("index.html") : req_path.substr(1);
+  if (rel_sv.empty() || rel_sv.back() == '/') {
+    return HttpReply::error(403, "forbidden asset path");
+  }
+
+  std::filesystem::path rel_path;
+  std::size_t pos = 0;
+  while (pos < rel_sv.size()) {
+    const std::size_t slash = rel_sv.find('/', pos);
+    const std::string_view seg =
+        (slash == std::string_view::npos) ? rel_sv.substr(pos) : rel_sv.substr(pos, slash - pos);
+    if (seg.empty() || seg == "." || seg == "..") {
+      return HttpReply::error(403, "forbidden asset path");
+    }
+    rel_path /= std::string(seg);
+    if (slash == std::string_view::npos) break;
+    pos = slash + 1;
+  }
+
+  const auto mime = mime_type_for_extension(rel_path.extension().string());
+  if (!mime.has_value()) {
+    return HttpReply::error(403, "disallowed static asset type");
+  }
+
+  std::error_code ec;
+  const auto root_canon = std::filesystem::weakly_canonical(web_root, ec);
+  if (ec || !std::filesystem::is_directory(root_canon, ec)) {
+    return std::nullopt;
+  }
+
+  const auto candidate = std::filesystem::weakly_canonical(root_canon / rel_path, ec);
+  if (ec) {
+    return HttpReply::error(403, "invalid asset path");
+  }
+
+  // Strictly enforce containment inside root_canon (also blocks symlink escapes).
+  auto root_it = root_canon.begin();
+  auto cand_it = candidate.begin();
+  for (; root_it != root_canon.end(); ++root_it, ++cand_it) {
+    if (cand_it == candidate.end() || *cand_it != *root_it) {
+      return HttpReply::error(403, "path traversal blocked");
+    }
+  }
+  if (cand_it == candidate.end()) {
+    return HttpReply::error(403, "directory listing forbidden");
+  }
+
+  if (!std::filesystem::exists(candidate, ec) || ec) {
+    return std::nullopt;
+  }
+  if (!std::filesystem::is_regular_file(candidate, ec) || ec) {
+    return HttpReply::error(403, "asset is not a regular file");
+  }
+
+  const auto sz = std::filesystem::file_size(candidate, ec);
+  if (ec || sz > kMaxStaticAssetBytes) {
+    return HttpReply::error(403, "asset exceeds size limit");
+  }
+
+  std::ifstream in(candidate, std::ios::binary);
+  if (!in.is_open()) {
+    return std::nullopt;
+  }
+  std::string body(static_cast<std::size_t>(sz), '\0');
+  if (sz > 0 && !in.read(body.data(), static_cast<std::streamsize>(sz))) {
+    return HttpReply::error(500, "failed to read static asset");
+  }
+  return HttpReply::asset(200, *mime, std::move(body));
 }
 
 LocalHttpServer::LocalHttpServer(std::string bind_addr, std::uint16_t port, Handler handler)

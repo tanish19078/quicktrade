@@ -554,6 +554,30 @@ TEST(ControlApiTest, PreTradeRiskPreviewAndRiskGatedManualOrderLifecycle) {
   ASSERT_EQ(prev_bad.status, 200);
   EXPECT_EQ(nlohmann::json::parse(prev_bad.body)["outcome"].get<std::string>(), "reject");
 
+  // 2b. Wrong-side TP, tiny sub-nano qty (must NOT escalate to auto-size), and non-string asset -> 400.
+  EXPECT_EQ(ctrl.handle_request(
+                    {"POST", "/api/risk-preview", "",
+                     R"({"asset":"BTC","side":"long","entry_usd":"60000","stop_usd":"59000","tp_usd":"59500","qty":"0"})"},
+                    kDashboardHtml)
+                .status,
+            400);
+  EXPECT_EQ(ctrl.handle_request(
+                    {"POST", "/api/risk-preview", "",
+                     R"({"asset":"BTC","side":"long","entry_usd":"60000","stop_usd":"59000","qty":"0.0000000001"})"},
+                    kDashboardHtml)
+                .status,
+            400);
+  EXPECT_EQ(ctrl.handle_request(
+                    {"POST", "/api/risk-preview", "",
+                     R"({"asset":123,"side":"long","entry_usd":"60000","stop_usd":"59000"})"},
+                    kDashboardHtml)
+                .status,
+            400);
+
+  // 2c. Distinct SessionController instances emit distinct boot-nonce ETags (restart safety).
+  SessionController ctrl2(cfg, /*allow_mainnet=*/false);
+  EXPECT_NE(ctrl.status_json_with_etag().second, ctrl2.status_json_with_etag().second);
+
   // 3. Manual order when idle returns 409 Conflict.
   const auto idle_ord = ctrl.handle_request(
       {"POST", "/api/order", "",
@@ -597,6 +621,14 @@ TEST(ControlApiTest, PreTradeRiskPreviewAndRiskGatedManualOrderLifecycle) {
       ctrl.handle_request({"POST", "/api/order", "", ord_req.dump()}, kDashboardHtml);
   EXPECT_EQ(dup_rep.status, 422);
   EXPECT_EQ(nlohmann::json::parse(dup_rep.body)["outcome"].get<std::string>(), "reject");
+
+  // Unsubscribed coin ("SOL" while session runs on "BTC") rejected with 422.
+  const auto other_rep = ctrl.handle_request(
+      {"POST", "/api/order", "",
+       R"({"asset":"SOL","side":"long","entry_usd":"150","stop_usd":"140","qty":"0"})"},
+      kDashboardHtml);
+  EXPECT_EQ(other_rep.status, 422);
+  EXPECT_EQ(nlohmann::json::parse(other_rep.body)["outcome"].get<std::string>(), "reject");
 
   // Single-position close closes BTC cleanly while keeping session LIVE.
   const auto close_rep =

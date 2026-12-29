@@ -113,6 +113,8 @@ struct HyperliquidManualAction {
   Type type{Type::SubmitIntent};
   schemas::v1::IntentV1 intent;
   std::string close_asset;
+  // Optional pre-execution claim hook: returns false if the caller timed out & cancelled.
+  std::function<bool()> try_begin;
   std::function<void(HyperliquidManualResult)> complete;
 };
 

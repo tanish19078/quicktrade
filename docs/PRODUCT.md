@@ -13,7 +13,7 @@
 
 | Mode / Surface | Entrypoint | Purpose |
 |---|---|---|
-| **One-Click Web Terminal** | `quicktrade_agent --serve --port 8080` (`scripts/start.{ps1,sh}`) | Embedded loopback-only (`127.0.0.1`) control UI for Simulator or Hyperliquid sessions, live equity SVG, multi-asset ticker, on-demand bench, and Emergency **KILL & FLATTEN**. |
+| **Bloomberg-Style Web Terminal** | `quicktrade_agent --serve --port 8080` (`scripts/start.{ps1,sh}`) | Zero-bundler loopback-only (`127.0.0.1`) terminal pairing direct Hyperliquid Mainnet public market feeds (`MON`, `GP`, `BOOK`, `FUND`, `MOST`, `IMAP`, `EQS`, `DES`, `PORT`, `CORR`, `W`, `ALRT`) with native C++20 survival execution (`TRADE` risk-gated order ticket + pre-trade preview, `RISK`, `STRAT`, real-Mainnet `BT` walk-forward lab, read-only `WAL`, `PERF`, `BENCH`, `CALC`, `MCHK`, and Emergency **KILL & FLATTEN**). |
 | **Offline Portfolio Simulator** | `quicktrade_agent --sim [--assets BTC,ETH,SOL] --ticks N --seed S --strategy adaptive` | Deterministic synthetic tick simulation through the full RiskEngine + HMAC + WAL + ExchangeSimulator pipeline. |
 | **Hot-Path Microbenchmark** | `quicktrade_agent --bench` | Measures `PriceRing`, `ULID + HMAC-SHA256`, and 100k-tick end-to-end throughput across all 5 strategies. |
 | **Historical Backtester** | `quicktrade_backtest --compare-all --walk-forward K --funding-ppm N --data FILE` | Chronological K-fold OOS validation, Welford Sharpe/Sortino metrics, perpetual funding accrual, and multi-strategy ranking. |

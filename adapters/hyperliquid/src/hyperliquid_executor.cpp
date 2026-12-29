@@ -976,24 +976,19 @@ schemas::v1::ExecutionReportV1 HyperliquidExecutor::place(
   return submit_orders_(orders, grouping, cmd.command_uuid, cmd.intent_uuid, wire_qty_nano);
 }
 
-schemas::v1::ExecutionReportV1 HyperliquidExecutor::cancel_all() {
+schemas::v1::ExecutionReportV1 HyperliquidExecutor::cancel_orders(
+    const std::vector<HlCancelWire>& cancels) {
   using namespace schemas::v1;
   ExecutionReportV1 rep;
   rep.at_ns = clock_.now_ns();
 
-  auto open = fetch_open_orders();
-  if (!open.has_value()) {
-    rep.status = ExecutionStatusV1::NetworkError;
-    rep.detail = open.error().message;
-    return rep;
-  }
-  if (open->empty()) {
+  if (cancels.empty()) {
     rep.status = ExecutionStatusV1::Cancelled;
     rep.detail = "no open orders";
     return rep;
   }
 
-  const auto action_mp = pack_cancel_action(*open);
+  const auto action_mp = pack_cancel_action(cancels);
   const std::uint64_t nonce = next_nonce_ms();
   auto sig = signer_.sign_l1_action(action_mp, nonce, cfg_.mainnet, vault_bytes_);
   if (!sig.has_value()) {
@@ -1005,7 +1000,7 @@ schemas::v1::ExecutionReportV1 HyperliquidExecutor::cancel_all() {
   nlohmann::ordered_json action_j;
   action_j["type"] = "cancel";
   nlohmann::ordered_json cancels_j = nlohmann::ordered_json::array();
-  for (const auto& c : *open) {
+  for (const auto& c : cancels) {
     nlohmann::ordered_json cj;
     cj["a"] = c.asset;
     cj["o"] = c.oid;
@@ -1017,10 +1012,10 @@ schemas::v1::ExecutionReportV1 HyperliquidExecutor::cancel_all() {
       build_exchange_envelope(std::move(action_j), nonce, *sig, vault_hex_).dump();
 
   if (cfg_.dry_run) {
-    QUICKTRADE_LOG_INFO("hyperliquid dry_run cancel_all ({} order(s), nonce={}): {}",
-                   open->size(), nonce, body);
+    QUICKTRADE_LOG_INFO("hyperliquid dry_run cancel ({} order(s), nonce={}): {}",
+                        cancels.size(), nonce, body);
     rep.status = ExecutionStatusV1::Cancelled;
-    rep.detail = "dry_run cancel_all (" + std::to_string(open->size()) + ")";
+    rep.detail = "dry_run cancel (" + std::to_string(cancels.size()) + ")";
     return rep;
   }
 
@@ -1035,7 +1030,7 @@ schemas::v1::ExecutionReportV1 HyperliquidExecutor::cancel_all() {
     const auto rj = nlohmann::json::parse(resp.body);
     if (json_string_field(rj, "status") == "ok") {
       rep.status = ExecutionStatusV1::Cancelled;
-      rep.detail = "cancelled " + std::to_string(open->size()) + " order(s)";
+      rep.detail = "cancelled " + std::to_string(cancels.size()) + " order(s)";
       return rep;
     }
     rep.status = ExecutionStatusV1::NetworkError;
@@ -1045,6 +1040,38 @@ schemas::v1::ExecutionReportV1 HyperliquidExecutor::cancel_all() {
     rep.detail = std::string("cancel response parse error: ") + e.what();
   }
   return rep;
+}
+
+schemas::v1::ExecutionReportV1 HyperliquidExecutor::cancel_orders_for_asset(std::string_view coin) {
+  using namespace schemas::v1;
+  auto open = fetch_open_orders_detailed();
+  if (!open.has_value()) {
+    ExecutionReportV1 rep;
+    rep.at_ns = clock_.now_ns();
+    rep.status = ExecutionStatusV1::NetworkError;
+    rep.detail = open.error().message;
+    return rep;
+  }
+  std::vector<HlCancelWire> matching;
+  for (const auto& o : *open) {
+    if (o.coin == coin && o.oid > 0) {
+      matching.push_back(HlCancelWire{.asset = o.asset, .oid = o.oid});
+    }
+  }
+  return cancel_orders(matching);
+}
+
+schemas::v1::ExecutionReportV1 HyperliquidExecutor::cancel_all() {
+  using namespace schemas::v1;
+  auto open = fetch_open_orders();
+  if (!open.has_value()) {
+    ExecutionReportV1 rep;
+    rep.at_ns = clock_.now_ns();
+    rep.status = ExecutionStatusV1::NetworkError;
+    rep.detail = open.error().message;
+    return rep;
+  }
+  return cancel_orders(*open);
 }
 
 schemas::v1::ExecutionReportV1 HyperliquidExecutor::close(const std::string& asset_base,

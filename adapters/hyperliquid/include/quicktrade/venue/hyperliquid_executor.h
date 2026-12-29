@@ -122,6 +122,12 @@ class HyperliquidExecutor final : public exec::OrderExecutor {
                                        const std::string& position_side,
                                        core::Qty quantity_nano) override;
 
+  // Cancel an explicit list of open orders (including resting SL/TP trigger orders).
+  schemas::v1::ExecutionReportV1 cancel_orders(const std::vector<HlCancelWire>& cancels);
+  // Cancel all open/trigger orders resting for a single coin (used on single-position close
+  // and multi-position orphan-trigger sweeps).
+  schemas::v1::ExecutionReportV1 cancel_orders_for_asset(std::string_view coin);
+
   // Exchange info / reconciliation endpoints (POST /info)
   core::Result<std::size_t> refresh_meta();
   core::Result<std::unordered_map<std::string, core::Price>> fetch_all_mids();

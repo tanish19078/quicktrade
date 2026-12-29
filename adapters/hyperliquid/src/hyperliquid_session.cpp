@@ -716,8 +716,56 @@ HyperliquidSessionSummary HyperliquidSession::run(
     callbacks_.drain_manual_actions(actions);
     if (actions.empty()) return false;
 
-    const core::Nanos now_ns = clock_.now_ns();
+    bool did_work = false;
     for (auto& act : actions) {
+      // RAII guard ensures no waiter ever hangs even if an exception aborts mid-action.
+      struct CompleteGuard {
+        std::function<void(HyperliquidManualResult)>& fn;
+        bool completed{false};
+        ~CompleteGuard() {
+          if (!completed && fn) {
+            fn(HyperliquidManualResult{
+                .ok = false,
+                .outcome = "error",
+                .reason = "aborted",
+                .detail = "session aborted manual action",
+            });
+          }
+        }
+      } cguard{act.complete, false};
+
+      if (act.try_begin && !act.try_begin()) {
+        cguard.completed = true;
+        continue;
+      }
+
+      if (trigger_manual_kill()) {
+        cguard.completed = true;
+        if (act.complete) {
+          act.complete(HyperliquidManualResult{
+              .ok = false,
+              .outcome = "reject",
+              .reason = "kill_switch_armed",
+              .detail = "emergency kill triggered",
+          });
+        }
+        continue;
+      }
+      if (stop_req.load(std::memory_order_acquire)) {
+        cguard.completed = true;
+        if (act.complete) {
+          act.complete(HyperliquidManualResult{
+              .ok = false,
+              .outcome = "reject",
+              .reason = "state_not_live",
+              .detail = "session stopping",
+          });
+        }
+        continue;
+      }
+
+      did_work = true;
+      const core::Nanos now_ns = clock_.now_ns();
       HyperliquidManualResult res;
       if (act.type == HyperliquidManualAction::Type::ClosePosition) {
         const auto rep = order_manager.close_position(account, act.close_asset);
@@ -730,6 +778,16 @@ HyperliquidSessionSummary HyperliquidSession::run(
                   rep.status == schemas::v1::ExecutionStatusV1::Accepted);
         res.outcome = res.ok ? "closed" : "reject";
         res.reason = res.exec_status;
+        if (rep.status == schemas::v1::ExecutionStatusV1::Filled) {
+          // Immediately clear local position & trailing-stop state so incoming WS ticks
+          // before the next REST reconcile never amend/re-place stops on a flat coin.
+          account.erase_position(core::PositionId{"hl-" + act.close_asset});
+          trail.erase(act.close_asset);
+          persist_trail_if_dirty(now_ns);
+          if (!session_cfg_.dry_run) {
+            (void)exec.cancel_orders_for_asset(act.close_asset);
+          }
+        }
         if (res.ok) {
           need_reconcile = true;
           emit_event("ok", "Manual close " + act.close_asset + " (" + rep.detail + ")");
@@ -738,69 +796,85 @@ HyperliquidSessionSummary HyperliquidSession::run(
         }
       } else {
         auto intent = std::move(act.intent);
-        if (intent.intent_uuid.empty()) intent.intent_uuid = ulid.next();
-        if (intent.strategy_name.empty()) intent.strategy_name = "manual_terminal";
-        intent.emitted_at_ns = now_ns;
-        const auto decision = engine.evaluate(intent);
-        res.outcome = nlohmann::json(decision.outcome).get<std::string>();
-        res.reason = nlohmann::json(decision.reason).get<std::string>();
-        res.detail = decision.detail;
-        if (decision.outcome == schemas::v1::RiskOutcomeV1::Reject || !decision.command.has_value()) {
+        if (strategies.find(intent.asset_base) == strategies.end()) {
           res.ok = false;
-          emit_event("warn", "Manual order rejected (" + intent.asset_base + "): " + res.reason +
-                                 (decision.detail.empty() ? "" : " - " + decision.detail));
+          res.outcome = "reject";
+          res.reason = "invalid_intent";
+          res.detail = "asset '" + intent.asset_base + "' is not subscribed in active session (" +
+                       coins_csv + ")";
+          emit_event("warn", "Manual order rejected: " + res.detail);
         } else {
-          ++intents_sent;
-          const auto& cmd = *decision.command;
-          const auto rep = order_manager.execute(cmd);
-          res.exec_status = nlohmann::json(rep.status).get<std::string>();
-          res.detail = rep.detail;
-          res.qty_nano = rep.filled_quantity_nano > 0 ? rep.filled_quantity_nano : cmd.quantity_nano;
-          res.avg_fill_micro = rep.average_fill_price_micro > 0 ? rep.average_fill_price_micro
-                                                                : cmd.entry_limit_price_micro;
-          res.ok = (rep.status == schemas::v1::ExecutionStatusV1::Filled ||
-                    rep.status == schemas::v1::ExecutionStatusV1::PartiallyFilled ||
-                    rep.status == schemas::v1::ExecutionStatusV1::Accepted);
-          emit_event(res.ok ? "ok" : "warn",
-                     "Manual " + cmd.position_side + " " + cmd.asset_base + " qty=" +
-                         core::format_qty_nano(cmd.quantity_nano) + " (" + rep.detail + ")");
-          if (rep.status == schemas::v1::ExecutionStatusV1::Filled ||
-              rep.status == schemas::v1::ExecutionStatusV1::PartiallyFilled) {
-            ++fills;
-            if (session_cfg_.use_ws && rep.detail.rfind("oid=", 0) == 0 && rep.detail.size() > 4) {
-              if (sync_filled_oids.size() >= kMaxSyncFilledOids) sync_filled_oids.clear();
-              sync_filled_oids.insert(rep.detail.substr(4));
+          if (intent.intent_uuid.empty()) intent.intent_uuid = ulid.next();
+          if (intent.strategy_name.empty()) intent.strategy_name = "manual_terminal";
+          intent.emitted_at_ns = now_ns;
+          const auto decision = engine.evaluate(intent);
+          res.outcome = nlohmann::json(decision.outcome).get<std::string>();
+          res.reason = nlohmann::json(decision.reason).get<std::string>();
+          res.detail = decision.detail;
+          if (decision.outcome == schemas::v1::RiskOutcomeV1::Reject ||
+              !decision.command.has_value()) {
+            res.ok = false;
+            emit_event("warn", "Manual order rejected (" + intent.asset_base + "): " + res.reason +
+                                   (decision.detail.empty() ? "" : " - " + decision.detail));
+          } else {
+            ++intents_sent;
+            const auto& cmd = *decision.command;
+            const auto rep = order_manager.execute(cmd);
+            res.exec_status = nlohmann::json(rep.status).get<std::string>();
+            res.detail = rep.detail;
+            res.qty_nano =
+                rep.filled_quantity_nano > 0 ? rep.filled_quantity_nano : cmd.quantity_nano;
+            res.avg_fill_micro = rep.average_fill_price_micro > 0 ? rep.average_fill_price_micro
+                                                                  : cmd.entry_limit_price_micro;
+            res.ok = (rep.status == schemas::v1::ExecutionStatusV1::Filled ||
+                      rep.status == schemas::v1::ExecutionStatusV1::PartiallyFilled ||
+                      rep.status == schemas::v1::ExecutionStatusV1::Accepted);
+            if (!res.ok) {
+              res.reason = res.exec_status;
             }
-            const auto pos_side = (cmd.position_side == "short") ? core::PositionSide::Short
-                                                                 : core::PositionSide::Long;
-            const core::Price entry_px = rep.average_fill_price_micro > 0
-                                             ? rep.average_fill_price_micro
-                                             : cmd.entry_limit_price_micro;
-            const std::string sl_cloid =
-                (cmd.stop_intent_id.has_value() && !cmd.stop_intent_id->empty())
-                    ? cloid_from_id(*cmd.stop_intent_id)
-                    : std::string{};
-            account::Position opt_pos;
-            opt_pos.id = core::PositionId{"hl-" + cmd.asset_base};
-            opt_pos.asset = core::Asset{cmd.asset_base};
-            opt_pos.side = pos_side;
-            opt_pos.quantity = rep.filled_quantity_nano;
-            opt_pos.entry_price = entry_px;
-            opt_pos.mark_price = entry_px;
-            if (cmd.stop_trigger_price_micro.has_value()) {
-              opt_pos.stop_price = *cmd.stop_trigger_price_micro;
+            emit_event(res.ok ? "ok" : "warn",
+                       "Manual " + cmd.position_side + " " + cmd.asset_base + " qty=" +
+                           core::format_qty_nano(cmd.quantity_nano) + " (" + rep.detail + ")");
+            if (rep.status == schemas::v1::ExecutionStatusV1::Filled ||
+                rep.status == schemas::v1::ExecutionStatusV1::PartiallyFilled) {
+              ++fills;
+              if (session_cfg_.use_ws && rep.detail.rfind("oid=", 0) == 0 &&
+                  rep.detail.size() > 4) {
+                if (sync_filled_oids.size() >= kMaxSyncFilledOids) sync_filled_oids.clear();
+                sync_filled_oids.insert(rep.detail.substr(4));
+              }
+              const auto pos_side = (cmd.position_side == "short") ? core::PositionSide::Short
+                                                                   : core::PositionSide::Long;
+              const core::Price entry_px = rep.average_fill_price_micro > 0
+                                               ? rep.average_fill_price_micro
+                                               : cmd.entry_limit_price_micro;
+              const std::string sl_cloid =
+                  (cmd.stop_intent_id.has_value() && !cmd.stop_intent_id->empty())
+                      ? cloid_from_id(*cmd.stop_intent_id)
+                      : std::string{};
+              account::Position opt_pos;
+              opt_pos.id = core::PositionId{"hl-" + cmd.asset_base};
+              opt_pos.asset = core::Asset{cmd.asset_base};
+              opt_pos.side = pos_side;
+              opt_pos.quantity = rep.filled_quantity_nano;
+              opt_pos.entry_price = entry_px;
+              opt_pos.mark_price = entry_px;
+              if (cmd.stop_trigger_price_micro.has_value()) {
+                opt_pos.stop_price = *cmd.stop_trigger_price_micro;
+              }
+              account.upsert_position(std::move(opt_pos));
+              trail.register_position(cmd.asset_base, pos_side, rep.filled_quantity_nano, entry_px,
+                                      cmd.stop_trigger_price_micro.value_or(0), 0, sl_cloid);
+              persist_trail_if_dirty(now_ns);
             }
-            account.upsert_position(std::move(opt_pos));
-            trail.register_position(cmd.asset_base, pos_side, rep.filled_quantity_nano, entry_px,
-                                    cmd.stop_trigger_price_micro.value_or(0), 0, sl_cloid);
-            persist_trail_if_dirty(now_ns);
+            need_reconcile = true;
           }
-          need_reconcile = true;
         }
       }
+      cguard.completed = true;
       if (act.complete) act.complete(std::move(res));
     }
-    return true;
+    return did_work;
   };
 
   auto perform_reconcile = [&](core::Nanos now_ns, bool event_triggered, bool feed_healthy,
@@ -841,6 +915,30 @@ HyperliquidSessionSummary HyperliquidSession::run(
             } else {
               QUICKTRADE_LOG_ERROR("reconcile: failed to sweep runtime orphan orders: {}",
                                    crep.detail);
+            }
+          }
+        } else if (ch->open_positions > 0 && !open_det->empty()) {
+          // Sweep reduce-only/trigger orders left behind on coins that are now flat.
+          std::vector<HlCancelWire> flat_orphans;
+          for (const auto& o : *open_det) {
+            if ((o.reduce_only || o.is_trigger) && o.oid > 0 &&
+                !account.has_open_position(o.coin)) {
+              flat_orphans.push_back(HlCancelWire{.asset = o.asset, .oid = o.oid});
+            }
+          }
+          if (!flat_orphans.empty()) {
+            QUICKTRADE_LOG_WARN("reconcile: {} orphan trigger/reduce-only order(s) on flat coin(s)",
+                                flat_orphans.size());
+            if (!session_cfg_.dry_run) {
+              const auto crep = exec.cancel_orders(flat_orphans);
+              if (crep.status == schemas::v1::ExecutionStatusV1::Cancelled) {
+                summary.orphan_orders_swept += static_cast<int>(flat_orphans.size());
+                for (const auto& o : *open_det) {
+                  if (!account.has_open_position(o.coin)) live_stops_by_coin.erase(o.coin);
+                }
+                emit_event("warn", "Swept " + std::to_string(flat_orphans.size()) +
+                                       " flat-coin orphan trigger order(s)");
+              }
             }
           }
         }

@@ -9,6 +9,7 @@ class QuickTradeApi {
     this.listeners = new Map();
     this._timer = null;
     this._inFlight = false;
+    this._pendingForce = false;
     this._etag = null;
   }
 
@@ -40,24 +41,32 @@ class QuickTradeApi {
   }
 
   async _json(url, opts = undefined) {
-    const headers = opts?.body
-      ? { 'Content-Type': 'application/json', 'X-QuickTrade-Client': '1' }
-      : { 'X-QuickTrade-Client': '1' };
-    const resp = await fetch(url, {
-      cache: 'no-store',
-      headers,
-      ...opts,
-    });
-    const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
-    if (!resp.ok && data.ok !== false) {
-      return { ok: false, status: resp.status, error: data.error || `HTTP ${resp.status}` };
+    try {
+      const headers = opts?.body
+        ? { 'Content-Type': 'application/json', 'X-QuickTrade-Client': '1' }
+        : { 'X-QuickTrade-Client': '1' };
+      const resp = await fetch(url, {
+        cache: 'no-store',
+        headers,
+        ...opts,
+      });
+      const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
+      if (!resp.ok && data.ok !== false) {
+        return { ok: false, status: resp.status, error: data.error || `HTTP ${resp.status}` };
+      }
+      return data;
+    } catch (err) {
+      return { ok: false, error: err?.message || 'loopback request failed' };
     }
-    return data;
   }
 
   async pollStatus(force = false) {
-    if (this._inFlight) return;
+    if (this._inFlight) {
+      if (force) this._pendingForce = true;
+      return;
+    }
     this._inFlight = true;
+    const wasConnected = this.connected;
     try {
       const headers = { 'X-QuickTrade-Client': '1' };
       if (!force && this._etag) headers['If-None-Match'] = this._etag;
@@ -78,17 +87,24 @@ class QuickTradeApi {
         this.connected = true;
         this.lastError = '';
         this.emit('status', data);
+        if (!wasConnected) this.fetchConfig();
       } else {
+        this._etag = null;
         this.connected = false;
         this.lastError = data?.error || `HTTP ${resp.status}`;
         this.emit('conn', false);
       }
     } catch (err) {
+      this._etag = null;
       this.connected = false;
       this.lastError = err.message || 'loopback unreachable';
       this.emit('conn', false);
     } finally {
       this._inFlight = false;
+      if (this._pendingForce) {
+        this._pendingForce = false;
+        this.pollStatus(true);
+      }
     }
   }
 

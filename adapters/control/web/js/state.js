@@ -113,6 +113,10 @@ class TerminalState {
 
   save() {
     try {
+      const cleanPanels = this.panels.map((p) => {
+        const { autoRun: _drop, ...restParams } = p.params || {};
+        return { ...p, params: restParams };
+      });
       localStorage.setItem(STORAGE_KEY, JSON.stringify({
         layout: this.layout,
         theme: this.theme,
@@ -120,7 +124,7 @@ class TerminalState {
         sector: this.sector,
         watchlist: this.watchlist,
         alerts: this.alerts,
-        panels: this.panels,
+        panels: cleanPanels,
       }));
     } catch (_) {}
   }

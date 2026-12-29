@@ -20,13 +20,19 @@ export function setLivePriceResolver(fn) {
 }
 
 function getRefPrice(coin) {
+  // During an active offline Sim session, use the Sim session's synthetic mark price
+  // so pre-filled order tickets match simulator execution prices instead of live Mainnet.
+  const s = qtApi.status;
+  if (s?.running && s?.mode === 'sim') {
+    if (s.asset_prices && s.asset_prices[coin] > 0) return s.asset_prices[coin];
+    if (s.last_price_usd > 0) return s.last_price_usd;
+  }
   if (livePriceResolver) {
     const px = livePriceResolver(coin);
     if (px > 0) return px;
   }
-  const ap = qtApi.status?.asset_prices;
-  if (ap && ap[coin] > 0) return ap[coin];
-  return qtApi.status?.last_price_usd || 65000;
+  if (s?.asset_prices && s.asset_prices[coin] > 0) return s.asset_prices[coin];
+  return s?.last_price_usd || 65000;
 }
 
 // ---------------------------------------------------------------------------
@@ -439,8 +445,67 @@ function mountBacktestPanel(container, panel) {
   let errMsg = '';
   let disposed = false;
 
-  function render() {
+  container.innerHTML = `
+    <div id="bt-controls" class="ctrl-bar" style="border:1px solid var(--border);margin-bottom:6px"></div>
+    <div id="bt-results"></div>
+  `;
+  const ctrlEl = container.querySelector('#bt-controls');
+  const resEl = container.querySelector('#bt-results');
+
+  function renderControls() {
     if (disposed) return;
+    const isLiveSrc = req.source !== 'synthetic';
+    ctrlEl.innerHTML = `
+      <label class="muted">DATA</label>
+      <select id="bt-source" class="qt-select">
+        <option value="mainnet" ${req.source === 'mainnet' ? 'selected' : ''}>REAL HL MAINNET</option>
+        <option value="synthetic" ${req.source === 'synthetic' ? 'selected' : ''}>OFFLINE SYNTHETIC</option>
+        <option value="testnet" ${req.source === 'testnet' ? 'selected' : ''}>HL TESTNET</option>
+      </select>
+      <label class="muted">STRAT</label>
+      <select id="bt-strat" class="qt-select">
+        ${['all', 'adaptive', 'momentum', 'donchian_breakout', 'range_mr', 'ma_cross'].map((s) =>
+          `<option value="${s}" ${req.strategy === s ? 'selected' : ''}>${s.toUpperCase()}</option>`
+        ).join('')}
+      </select>
+      <label class="muted">ASSETS</label>
+      <input id="bt-assets" class="qt-input" style="width:105px" value="${esc(req.assets)}" />
+      ${isLiveSrc ? `
+        <label class="muted">TF</label>
+        <select id="bt-iv" class="qt-select">
+          ${['1m', '3m', '5m', '15m', '30m', '1h', '4h'].map((iv) =>
+            `<option value="${iv}" ${req.interval === iv ? 'selected' : ''}>${iv}</option>`
+          ).join('')}
+        </select>
+        <label class="muted">HRS</label>
+        <input id="bt-hours" class="qt-input" type="number" min="6" max="504" style="width:56px" value="${esc(req.hours)}" />
+      ` : `
+        <label class="muted">TICKS</label>
+        <input id="bt-ticks" class="qt-input" type="number" style="width:68px" value="${esc(req.ticks)}" />
+        <label class="muted">SEED</label>
+        <input id="bt-seed" class="qt-input" type="number" style="width:48px" value="${esc(req.seed)}" />
+      `}
+      <label class="muted">WF</label>
+      <input id="bt-wf" class="qt-input" type="number" min="1" max="8" style="width:42px" value="${esc(req.walk_forward)}" />
+      <label class="muted">FUND</label>
+      <input id="bt-fund" class="qt-input" type="number" style="width:48px" value="${esc(req.funding_ppm)}" />
+      <button id="bt-run" class="kbtn kbtn-amber" ${running ? 'disabled' : ''}>${running ? 'RUNNING...' : 'RUN PARALLEL BT'}</button>
+    `;
+    ctrlEl.querySelector('#bt-source')?.addEventListener('change', (e) => {
+      syncFields();
+      req.source = e.target.value;
+      renderControls();
+    });
+    ctrlEl.querySelector('#bt-run')?.addEventListener('click', runNow);
+  }
+
+  function renderResults() {
+    if (disposed) return;
+    const runBtn = ctrlEl.querySelector('#bt-run');
+    if (runBtn) {
+      runBtn.disabled = running;
+      runBtn.textContent = running ? 'RUNNING...' : 'RUN PARALLEL BT';
+    }
     const rows = (result?.results || []).map((r) => {
       const wf = r.walk_forward;
       const wfHtml = wf
@@ -467,44 +532,7 @@ function mountBacktestPanel(container, panel) {
       `;
     }).join('');
 
-    const isLiveSrc = req.source !== 'synthetic';
-    container.innerHTML = `
-      <div class="ctrl-bar" style="border:1px solid var(--border);margin-bottom:6px">
-        <label class="muted">DATA</label>
-        <select id="bt-source" class="qt-select">
-          <option value="mainnet" ${req.source === 'mainnet' ? 'selected' : ''}>REAL HL MAINNET</option>
-          <option value="synthetic" ${req.source === 'synthetic' ? 'selected' : ''}>OFFLINE SYNTHETIC</option>
-          <option value="testnet" ${req.source === 'testnet' ? 'selected' : ''}>HL TESTNET</option>
-        </select>
-        <label class="muted">STRAT</label>
-        <select id="bt-strat" class="qt-select">
-          ${['all', 'adaptive', 'momentum', 'donchian_breakout', 'range_mr', 'ma_cross'].map((s) =>
-            `<option value="${s}" ${req.strategy === s ? 'selected' : ''}>${s.toUpperCase()}</option>`
-          ).join('')}
-        </select>
-        <label class="muted">ASSETS</label>
-        <input id="bt-assets" class="qt-input" style="width:105px" value="${esc(req.assets)}" />
-        ${isLiveSrc ? `
-          <label class="muted">TF</label>
-          <select id="bt-iv" class="qt-select">
-            ${['5m', '15m', '30m', '1h', '4h'].map((iv) =>
-              `<option value="${iv}" ${req.interval === iv ? 'selected' : ''}>${iv}</option>`
-            ).join('')}
-          </select>
-          <label class="muted">HRS</label>
-          <input id="bt-hours" class="qt-input" type="number" min="6" max="504" style="width:56px" value="${esc(req.hours)}" />
-        ` : `
-          <label class="muted">TICKS</label>
-          <input id="bt-ticks" class="qt-input" type="number" style="width:68px" value="${esc(req.ticks)}" />
-          <label class="muted">SEED</label>
-          <input id="bt-seed" class="qt-input" type="number" style="width:48px" value="${esc(req.seed)}" />
-        `}
-        <label class="muted">WF</label>
-        <input id="bt-wf" class="qt-input" type="number" min="1" max="8" style="width:42px" value="${esc(req.walk_forward)}" />
-        <label class="muted">FUND</label>
-        <input id="bt-fund" class="qt-input" type="number" style="width:48px" value="${esc(req.funding_ppm)}" />
-        <button id="bt-run" class="kbtn kbtn-amber" ${running ? 'disabled' : ''}>${running ? 'RUNNING...' : 'RUN PARALLEL BT'}</button>
-      </div>
+    resEl.innerHTML = `
       ${errMsg ? `<div class="dn" style="margin-bottom:6px">${esc(errMsg)}</div>` : ''}
       ${result ? `
         <div class="sec-hdr">
@@ -523,17 +551,10 @@ function mountBacktestPanel(container, panel) {
         </table>
       ` : `<div class="muted" style="padding:12px">Click <strong>RUN PARALLEL BT</strong> (or type <code>BT MAINNET 15M 168 &lt;GO&gt;</code>) to run K-fold walk-forward validation on real Hyperliquid Mainnet candles or offline synthetic regimes.</div>`}
     `;
-
-    container.querySelector('#bt-source')?.addEventListener('change', (e) => {
-      syncFields();
-      req.source = e.target.value;
-      render();
-    });
-    container.querySelector('#bt-run')?.addEventListener('click', runNow);
   }
 
   function syncFields() {
-    const g = (id) => container.querySelector(id);
+    const g = (id) => ctrlEl.querySelector(id);
     if (g('#bt-source')) req.source = g('#bt-source').value;
     if (g('#bt-strat')) req.strategy = g('#bt-strat').value;
     if (g('#bt-assets')) req.assets = g('#bt-assets').value.trim() || 'BTC';
@@ -546,21 +567,31 @@ function mountBacktestPanel(container, panel) {
   }
 
   async function runNow() {
+    if (running) return;
     syncFields();
     running = true;
     errMsg = '';
-    render();
-    const res = await qtApi.runBacktest(req);
-    if (disposed) return;
-    running = false;
-    if (res.ok) result = res;
-    else errMsg = res.error || 'Backtest failed';
-    render();
+    renderResults();
+    try {
+      const res = await qtApi.runBacktest(req);
+      if (disposed) return;
+      if (res.ok) result = res;
+      else errMsg = res.error || 'Backtest failed';
+    } catch (err) {
+      if (!disposed) errMsg = err?.message || 'Backtest failed';
+    } finally {
+      if (!disposed) {
+        running = false;
+        renderResults();
+      }
+    }
   }
 
-  render();
+  renderControls();
+  renderResults();
   if (panel.params?.autoRun) {
     panel.params.autoRun = false;
+    state.save();
     runNow();
   }
   return { dispose() { disposed = true; } };
@@ -1109,6 +1140,8 @@ function mountTradePanel(container, panel) {
   let side = initSide;
   let disposed = false;
   let previewTimer = null;
+  let previewSeq = 0;
+  let lastRiskSig = '';
   let lastPreview = null;
   let submitting = false;
 
@@ -1173,17 +1206,15 @@ function mountTradePanel(container, panel) {
   const posBox = container.querySelector('#tr-pos-box');
 
   function readPayload() {
-    const entry_usd = Number(entryIn.value);
-    const stop_usd = Number(stopIn.value);
-    const tp_val = Number(tpIn.value);
-    const qty = Math.max(0, Number(qtyIn.value) || 0);
+    const tpStr = tpIn.value.trim();
+    const qtyStr = qtyIn.value.trim();
     return {
       asset: panel.sec,
       side,
-      entry_usd,
-      stop_usd,
-      tp_usd: tp_val > 0 ? tp_val : null,
-      qty,
+      entry_usd: entryIn.value.trim(),
+      stop_usd: stopIn.value.trim(),
+      tp_usd: tpStr.length ? tpStr : null,
+      qty: qtyStr.length ? qtyStr : '0',
     };
   }
 
@@ -1222,9 +1253,10 @@ function mountTradePanel(container, panel) {
 
   async function runPreview() {
     if (disposed) return;
+    const seq = ++previewSeq;
     const payload = readPayload();
     const res = await qtApi.previewRisk(payload);
-    if (disposed) return;
+    if (disposed || seq !== previewSeq) return;
     lastPreview = res;
     if (!res.ok) {
       prevEl.innerHTML = `<span class="dn bold">INVALID INPUT:</span> ${esc(res.error || 'check fields')}`;
@@ -1249,7 +1281,12 @@ function mountTradePanel(container, panel) {
     renderSessionStatus();
   }
 
-  function schedulePreview() {
+  function schedulePreview(invalidate = true) {
+    if (invalidate) {
+      ++previewSeq;
+      lastPreview = null;
+      renderSessionStatus();
+    }
     if (previewTimer) clearTimeout(previewTimer);
     previewTimer = setTimeout(runPreview, 160);
   }
@@ -1283,22 +1320,36 @@ function mountTradePanel(container, panel) {
   });
 
   submitBtn.addEventListener('click', async () => {
+    if (submitting) return;
     submitting = true;
     resEl.textContent = 'Submitting through RiskEngine...';
     resEl.className = 'mono amber';
     renderSessionStatus();
-    const res = await qtApi.submitManualOrder(readPayload());
-    if (disposed) return;
-    submitting = false;
-    if (res.ok) {
-      resEl.textContent = `OK: ${res.exec_status || res.outcome} ${res.qty || ''} @ ${fmtPrice(res.avg_fill_usd)} (${res.detail || 'filled'})`;
-      resEl.className = 'mono up bold';
-    } else {
-      resEl.textContent = `REJECTED: ${res.reason || res.error || 'denied'}${res.detail ? ` (${res.detail})` : ''}`;
-      resEl.className = 'mono dn bold';
+    try {
+      const res = await qtApi.submitManualOrder(readPayload());
+      if (disposed) return;
+      if (res.ok) {
+        resEl.textContent = `OK: ${res.exec_status || res.outcome} ${res.qty || ''} @ ${fmtPrice(res.avg_fill_usd)} (${res.detail || 'filled'})`;
+        resEl.className = 'mono up bold';
+      } else {
+        const why = res.exec_status && res.reason === 'approved'
+          ? res.exec_status
+          : (res.reason || res.error || 'denied');
+        resEl.textContent = `REJECTED: ${why}${res.detail ? ` (${res.detail})` : ''}`;
+        resEl.className = 'mono dn bold';
+      }
+    } catch (err) {
+      if (!disposed) {
+        resEl.textContent = `ERR: ${err?.message || 'submit failed'}`;
+        resEl.className = 'mono dn bold';
+      }
+    } finally {
+      if (!disposed) {
+        submitting = false;
+        schedulePreview(false);
+        renderSessionStatus();
+      }
     }
-    schedulePreview();
-    renderSessionStatus();
   });
 
   const onClick = async (e) => {
@@ -1339,9 +1390,15 @@ function mountTradePanel(container, panel) {
 
   renderSessionStatus();
   runPreview();
-  const off = qtApi.on('status', () => {
+  const off = qtApi.on('status', (s) => {
     renderSessionStatus();
-    schedulePreview();
+    const sig = s
+      ? `${s.running}|${s.app_state}|${s.kill_switch_armed}|${s.asset}|${(s.open_positions || []).length}|${Math.round(num(s.equity_usd))}|${Math.round(num(s.open_heat_usd))}|${s.cooldown_remaining_s}`
+      : '';
+    if (sig !== lastRiskSig) {
+      lastRiskSig = sig;
+      schedulePreview(false);
+    }
   });
 
   return {
@@ -1363,61 +1420,81 @@ function mountMchkPanel(container, panel) {
   let disposed = false;
 
   async function runDiagnostics() {
+    if (running) return;
     running = true;
     render();
-    const [cfg, hl, wal] = await Promise.all([
-      qtApi.fetchConfig(),
-      qtApi.runHlCheck('mainnet'),
-      qtApi.fetchJournal(20),
-    ]);
-    if (disposed) return;
+    try {
+      const [cfg, hl, wal] = await Promise.all([
+        qtApi.fetchConfig(),
+        qtApi.runHlCheck('mainnet'),
+        qtApi.fetchJournal(20),
+      ]);
+      if (disposed) return;
 
-    const lim = cfg?.limits || {};
-    const rules = cfg?.rules || {};
-    const rec = wal?.recovery || {};
+      const cfgOk = Boolean(cfg?.ok);
+      const lim = cfg?.limits || {};
+      const rules = cfg?.rules || {};
+      const rec = wal?.recovery || {};
+      const tripBps = num(lim.floating_loss_trip_bps, 0);
+      const guardrailsOk = cfgOk && tripBps > 0 && tripBps <= 7500 &&
+        num(lim.breakeven_trigger_r_bps, 0) > 0 && num(lim.max_portfolio_open_risk_bps, 0) > 0;
 
-    checks = [
-      {
-        name: 'C++20 Loopback Engine & Hyperliquid Adapter',
-        status: cfg?.ok && cfg?.hyperliquid_compiled ? 'PASS' : 'FAIL',
-        detail: cfg?.hyperliquid_compiled ? 'quicktrade_hyperliquid compiled (Keccak-256 + EIP-712 + TLS WS)' : 'Hyperliquid support not compiled',
-      },
-      {
-        name: 'Hyperliquid Mainnet Public /info Connectivity',
-        status: hl?.ok ? 'PASS' : 'FAIL',
-        detail: hl?.ok
-          ? `${hl.endpoint} reachable · ${num(hl.universe_assets)} perps · ${num(hl.live_mids)} live mids`
-          : `Unreachable: ${hl?.error || 'network error'}`,
-      },
-      {
-        name: 'HYPERLIQUID_PRIVATE_KEY Environment Variable',
-        status: cfg?.hyperliquid_key_configured ? 'PASS' : 'WARN',
-        detail: cfg?.hyperliquid_key_configured
-          ? 'Configured in native C++ process env (use trade-only API Agent Wallet)'
-          : 'Not set — required before live/dry-run --live-hl execution (public feeds need no key)',
-      },
-      {
-        name: 'Mainnet Execution Double-Opt-In Guard',
-        status: cfg?.mainnet_allowed ? 'WARN' : 'PASS',
-        detail: cfg?.mainnet_allowed
-          ? 'MAINNET EXECUTION UNLOCKED (--mainnet --i-understand-mainnet active!)'
-          : 'MAINNET EXECUTION LOCKED (safe default; restart with --mainnet --i-understand-mainnet when ready)',
-      },
-      {
-        name: 'Survival Guardrails (Kill 70% / 1.2R BE-Trail / Open Heat)',
-        status: (num(lim.floating_loss_trip_bps) <= 7500 && num(lim.breakeven_trigger_r_bps) > 0 && num(lim.max_portfolio_open_risk_bps) > 0) ? 'PASS' : 'WARN',
-        detail: `DD $${num(rules.max_overall_dd_usd)} · Daily $${num(rules.max_daily_loss_usd)} · Kill ${(num(lim.floating_loss_trip_bps) / 100).toFixed(0)}% · BE/Trail ${(num(lim.breakeven_trigger_r_bps) / 10000).toFixed(1)}R · Heat ${(num(lim.max_portfolio_open_risk_bps) / 100).toFixed(0)}%`,
-      },
-      {
-        name: 'SQLite WAL Crash-Recovery Integrity',
-        status: wal?.ok && num(rec.unresolved_intents) === 0 ? 'PASS' : 'WARN',
-        detail: wal?.exists
-          ? `${wal.path} · unresolved=${num(rec.unresolved_intents)} · kill_trips=${num(rec.kill_switch_trips)} · divergences=${num(rec.reconcile_divergences)}`
-          : `Fresh journal (${wal?.path || 'logs/journal.db'}) — will initialize on first live session`,
-      },
-    ];
-    running = false;
-    render();
+      checks = [
+        {
+          name: 'C++20 Loopback Engine & Hyperliquid Adapter',
+          status: cfgOk && cfg?.hyperliquid_compiled ? 'PASS' : 'FAIL',
+          detail: cfgOk
+            ? (cfg?.hyperliquid_compiled ? 'quicktrade_hyperliquid compiled (Keccak-256 + EIP-712 + TLS WS)' : 'Hyperliquid support not compiled')
+            : `Loopback unreachable: ${cfg?.error || 'error'}`,
+        },
+        {
+          name: 'Hyperliquid Mainnet Public /info Connectivity',
+          status: hl?.ok ? 'PASS' : 'FAIL',
+          detail: hl?.ok
+            ? `${hl.endpoint} reachable · ${num(hl.universe_assets)} perps · ${num(hl.live_mids)} live mids`
+            : `Unreachable: ${hl?.error || 'network error'}`,
+        },
+        {
+          name: 'HYPERLIQUID_PRIVATE_KEY Environment Variable',
+          status: !cfgOk ? 'FAIL' : (cfg?.hyperliquid_key_configured ? 'PASS' : 'WARN'),
+          detail: !cfgOk
+            ? 'Config unavailable'
+            : (cfg?.hyperliquid_key_configured
+                ? 'Configured in native C++ process env (use trade-only API Agent Wallet)'
+                : 'Not set — required before live/dry-run --live-hl execution (public feeds need no key)'),
+        },
+        {
+          name: 'Mainnet Execution Double-Opt-In Guard',
+          status: !cfgOk ? 'FAIL' : (cfg?.mainnet_allowed ? 'WARN' : 'PASS'),
+          detail: !cfgOk
+            ? 'Config unavailable'
+            : (cfg?.mainnet_allowed
+                ? 'MAINNET EXECUTION UNLOCKED (--mainnet --i-understand-mainnet active!)'
+                : 'MAINNET EXECUTION LOCKED (safe default; restart with --mainnet --i-understand-mainnet when ready)'),
+        },
+        {
+          name: 'Survival Guardrails (Kill 70% / 1.2R BE-Trail / Open Heat)',
+          status: !cfgOk ? 'FAIL' : (guardrailsOk ? 'PASS' : 'WARN'),
+          detail: cfgOk
+            ? `DD $${num(rules.max_overall_dd_usd)} · Daily $${num(rules.max_daily_loss_usd)} · Kill ${(tripBps / 100).toFixed(0)}% · BE/Trail ${(num(lim.breakeven_trigger_r_bps) / 10000).toFixed(1)}R · Heat ${(num(lim.max_portfolio_open_risk_bps) / 100).toFixed(0)}%`
+            : 'Config unavailable',
+        },
+        {
+          name: 'SQLite WAL Crash-Recovery Integrity',
+          status: !wal?.ok ? 'FAIL' : (num(rec.unresolved_intents) === 0 ? 'PASS' : 'WARN'),
+          detail: !wal?.ok
+            ? `WAL read error: ${wal?.error || 'unavailable'}`
+            : (wal?.exists
+                ? `${wal.path} · unresolved=${num(rec.unresolved_intents)} · kill_trips=${num(rec.kill_switch_trips)} · divergences=${num(rec.reconcile_divergences)}`
+                : `Fresh journal (${wal?.path || 'logs/journal.db'}) — will initialize on first live session`),
+        },
+      ];
+    } finally {
+      if (!disposed) {
+        running = false;
+        render();
+      }
+    }
   }
 
   function render() {

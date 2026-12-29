@@ -58,6 +58,7 @@ double micro_to_usd(core::Money m) noexcept {
 
 constexpr std::size_t kMaxSessionAssets = 16;
 constexpr int kMaxConcurrentCompute = 2;
+constexpr int kMaxConcurrentManual = 2;
 
 bool is_safe_asset_symbol(std::string_view sym) {
   if (sym.empty() || sym.size() > 24) return false;
@@ -68,36 +69,92 @@ bool is_safe_asset_symbol(std::string_view sym) {
   return true;
 }
 
-std::optional<core::Price> parse_json_price_micro(const nlohmann::json& j, const char* key) {
-  if (!j.contains(key) || j[key].is_null()) return std::nullopt;
-  const auto& v = j[key];
-  if (v.is_string()) {
-    auto r = core::parse_price_micro(v.get<std::string>());
-    return r.has_value() ? std::optional<core::Price>{*r} : std::nullopt;
+std::string normalize_hl_symbol(std::string_view raw, bool preserve_hl_case) {
+  while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front()))) raw.remove_prefix(1);
+  while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back()))) raw.remove_suffix(1);
+  std::string s(raw);
+  if (!preserve_hl_case) {
+    for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return s;
   }
-  if (v.is_number()) {
-    const double d = v.get<double>();
-    if (!std::isfinite(d) || d < 0.0 || d > 1e11) return std::nullopt;
-    return static_cast<core::Price>(std::llround(d * static_cast<double>(core::kMicroPerUnit)));
+  const auto colon = s.find(':');
+  if (colon != std::string::npos && colon > 0) {
+    for (std::size_t i = 0; i < colon; ++i) {
+      s[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i])));
+    }
+    for (std::size_t i = colon + 1; i < s.size(); ++i) {
+      s[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(s[i])));
+    }
+    return s;
   }
-  return std::nullopt;
+  if (s.size() >= 2 && s[0] == 'k') {
+    for (std::size_t i = 1; i < s.size(); ++i) {
+      s[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(s[i])));
+    }
+    return s;
+  }
+  for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  return s;
 }
 
-std::optional<core::Qty> parse_json_qty_nano(const nlohmann::json& j, const char* key) {
-  if (!j.contains(key) || j[key].is_null()) return 0;
-  const auto& v = j[key];
+// Parse exact positive fixed-point decimal (truncating fractional digits strictly down)
+// from either a JSON string or JSON number literal (via exact decimal serialization, never float).
+bool parse_exact_decimal_scaled(const nlohmann::json& v,
+                                int scale_digits,
+                                std::int64_t max_int_part,
+                                std::int64_t& out_scaled,
+                                bool& saw_nonzero_input) {
+  saw_nonzero_input = false;
+  std::string s;
   if (v.is_string()) {
-    const std::string s = v.get<std::string>();
-    if (s.empty() || s == "0") return 0;
-    auto r = core::parse_qty_nano(s);
-    return r.has_value() ? std::optional<core::Qty>{*r} : std::nullopt;
+    s = v.get<std::string>();
+  } else if (v.is_number()) {
+    s = v.dump();
+  } else {
+    return false;
   }
-  if (v.is_number()) {
-    const double d = v.get<double>();
-    if (!std::isfinite(d) || d < 0.0 || d > 1e8) return std::nullopt;
-    return static_cast<core::Qty>(std::llround(d * static_cast<double>(core::kNanoPerUnit)));
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(0, 1);
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+  if (s.empty() || s.front() == '-' || s.find('e') != std::string::npos ||
+      s.find('E') != std::string::npos) {
+    return false;
   }
-  return std::nullopt;
+  if (s.front() == '+') s.erase(0, 1);
+  if (s.empty()) return false;
+
+  std::int64_t ipart = 0;
+  std::int64_t fpart = 0;
+  int fdigits = 0;
+  bool in_frac = false;
+  bool has_digit = false;
+  for (char c : s) {
+    if (c == '.') {
+      if (in_frac) return false;
+      in_frac = true;
+      continue;
+    }
+    if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+    has_digit = true;
+    const int d = c - '0';
+    if (d != 0) saw_nonzero_input = true;
+    if (!in_frac) {
+      if (ipart > (max_int_part - d) / 10) return false;
+      ipart = ipart * 10 + d;
+    } else if (fdigits < scale_digits) {
+      fpart = fpart * 10 + d;
+      ++fdigits;
+    }
+    // Extra fractional digits beyond scale_digits are truncated strictly DOWN.
+  }
+  if (!has_digit) return false;
+  std::int64_t scale = 1;
+  for (int i = 0; i < scale_digits; ++i) scale *= 10;
+  while (fdigits < scale_digits) {
+    fpart *= 10;
+    ++fdigits;
+  }
+  out_scaled = ipart * scale + fpart;
+  return true;
 }
 
 std::optional<schemas::v1::IntentV1> parse_manual_intent_json(const nlohmann::json& params,
@@ -106,15 +163,20 @@ std::optional<schemas::v1::IntentV1> parse_manual_intent_json(const nlohmann::js
     err_out = "order body must be a JSON object";
     return std::nullopt;
   }
-  const std::string raw_asset = params.value("asset", std::string{});
-  std::string asset = raw_asset;
-  while (!asset.empty() && std::isspace(static_cast<unsigned char>(asset.front()))) asset.erase(0, 1);
-  while (!asset.empty() && std::isspace(static_cast<unsigned char>(asset.back()))) asset.pop_back();
+  if (!params.contains("asset") || !params["asset"].is_string()) {
+    err_out = "asset must be a string symbol";
+    return std::nullopt;
+  }
+  const std::string asset = normalize_hl_symbol(params["asset"].get<std::string>(), true);
   if (!is_safe_asset_symbol(asset)) {
     err_out = "invalid asset symbol";
     return std::nullopt;
   }
-  std::string side = params.value("side", std::string{});
+  if (!params.contains("side") || !params["side"].is_string()) {
+    err_out = "side must be 'long' or 'short'";
+    return std::nullopt;
+  }
+  std::string side = params["side"].get<std::string>();
   for (char& c : side) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   if (side != "long" && side != "short" && side != "buy" && side != "sell") {
     err_out = "side must be 'long' or 'short'";
@@ -122,38 +184,80 @@ std::optional<schemas::v1::IntentV1> parse_manual_intent_json(const nlohmann::js
   }
   const bool is_long = (side == "long" || side == "buy");
 
-  const auto entry = parse_json_price_micro(params, "entry_usd");
-  if (!entry.has_value() || *entry <= 0) {
-    err_out = "entry_usd must be a positive number";
+  if (!params.contains("entry_usd") || params["entry_usd"].is_null()) {
+    err_out = "entry_usd is required";
     return std::nullopt;
   }
-  const auto stop = parse_json_price_micro(params, "stop_usd");
-  if (!stop.has_value() || *stop <= 0) {
-    err_out = "stop_usd must be a positive protective stop price";
+  std::int64_t entry_micro = 0;
+  bool entry_nz = false;
+  if (!parse_exact_decimal_scaled(params["entry_usd"], 6, 1'000'000'000LL, entry_micro, entry_nz) ||
+      entry_micro <= 0) {
+    err_out = "entry_usd must be a positive fixed-point decimal";
     return std::nullopt;
   }
+
+  if (!params.contains("stop_usd") || params["stop_usd"].is_null()) {
+    err_out = "stop_usd is required";
+    return std::nullopt;
+  }
+  std::int64_t stop_micro = 0;
+  bool stop_nz = false;
+  if (!parse_exact_decimal_scaled(params["stop_usd"], 6, 1'000'000'000LL, stop_micro, stop_nz) ||
+      stop_micro <= 0) {
+    err_out = "stop_usd must be a positive fixed-point protective stop price";
+    return std::nullopt;
+  }
+
   std::optional<core::Price> tp;
   if (params.contains("tp_usd") && !params["tp_usd"].is_null()) {
-    const auto parsed_tp = parse_json_price_micro(params, "tp_usd");
-    if (!parsed_tp.has_value()) {
-      err_out = "invalid tp_usd value";
-      return std::nullopt;
+    if (!(params["tp_usd"].is_string() && params["tp_usd"].get<std::string>().empty())) {
+      std::int64_t tp_micro = 0;
+      bool tp_nz = false;
+      if (!parse_exact_decimal_scaled(params["tp_usd"], 6, 1'000'000'000LL, tp_micro, tp_nz)) {
+        err_out = "invalid tp_usd fixed-point decimal";
+        return std::nullopt;
+      }
+      if (tp_nz && tp_micro <= 0) {
+        err_out = "tp_usd too small";
+        return std::nullopt;
+      }
+      if (tp_micro > 0) {
+        const bool valid_tp = is_long ? (tp_micro > entry_micro) : (tp_micro < entry_micro);
+        if (!valid_tp) {
+          err_out = is_long ? "long tp_usd must be strictly above entry_usd"
+                            : "short tp_usd must be strictly below entry_usd";
+          return std::nullopt;
+        }
+        tp = tp_micro;
+      }
     }
-    if (*parsed_tp > 0) tp = *parsed_tp;
   }
-  const auto qty = parse_json_qty_nano(params, "qty");
-  if (!qty.has_value() || *qty < 0) {
-    err_out = "qty must be non-negative (0 = auto RiskEngine sizing)";
-    return std::nullopt;
+
+  core::Qty qty_nano = 0;
+  if (params.contains("qty") && !params["qty"].is_null()) {
+    if (!(params["qty"].is_string() && params["qty"].get<std::string>().empty())) {
+      std::int64_t parsed_qty = 0;
+      bool qty_nz = false;
+      if (!parse_exact_decimal_scaled(params["qty"], 9, 1'000'000'000LL, parsed_qty, qty_nz)) {
+        err_out = "qty must be a non-negative fixed-point decimal (0 = auto RiskEngine sizing)";
+        return std::nullopt;
+      }
+      // Never escalate a tiny positive qty that truncated to 0 into full auto-sizing!
+      if (qty_nz && parsed_qty == 0) {
+        err_out = "qty is below minimum nano-unit precision (refusing to auto-size)";
+        return std::nullopt;
+      }
+      qty_nano = parsed_qty;
+    }
   }
 
   schemas::v1::IntentV1 intent;
   intent.strategy_name = "manual_terminal";
   intent.kind = is_long ? schemas::v1::IntentKindV1::OpenLong : schemas::v1::IntentKindV1::OpenShort;
-  intent.asset_base = std::move(asset);
-  intent.quantity_nano = *qty;
-  intent.suggested_entry_price_micro = *entry;
-  intent.stop_loss_price_micro = *stop;
+  intent.asset_base = asset;
+  intent.quantity_nano = qty_nano;
+  intent.suggested_entry_price_micro = entry_micro;
+  intent.stop_loss_price_micro = stop_micro;
   intent.take_profit_price_micro = tp;
   return intent;
 }
@@ -193,15 +297,23 @@ struct ComputeSlotGuard {
   ComputeSlotGuard& operator=(const ComputeSlotGuard&) = delete;
 };
 
-std::vector<std::string> resolve_assets(const StartSessionRequest& req) {
+std::vector<std::string> resolve_assets(const StartSessionRequest& req,
+                                        bool preserve_hl_case = false) {
   std::vector<std::string> out;
   auto append_csv = [&](std::string_view csv) {
-    for (auto& sym : app::SimRunner::parse_asset_list(csv)) {
-      if (out.size() >= kMaxSessionAssets) break;
-      if (!is_safe_asset_symbol(sym)) continue;
-      if (std::find(out.begin(), out.end(), sym) == out.end()) {
-        out.push_back(std::move(sym));
+    std::size_t pos = 0;
+    while (pos <= csv.size()) {
+      const std::size_t comma = csv.find(',', pos);
+      const std::string_view tok =
+          (comma == std::string_view::npos) ? csv.substr(pos) : csv.substr(pos, comma - pos);
+      std::string sym = normalize_hl_symbol(tok, preserve_hl_case);
+      if (out.size() < kMaxSessionAssets && is_safe_asset_symbol(sym)) {
+        if (std::find(out.begin(), out.end(), sym) == out.end()) {
+          out.push_back(std::move(sym));
+        }
       }
+      if (comma == std::string_view::npos) break;
+      pos = comma + 1;
     }
   };
   if (!req.assets.empty()) {
@@ -226,6 +338,10 @@ std::string join_csv(const std::vector<std::string>& items) {
 
 SessionController::SessionController(config::RuntimeConfig cfg, bool allow_mainnet)
     : cfg_(std::move(cfg)), allow_mainnet_(allow_mainnet) {
+  core::SystemClock wall;
+  core::Ulid boot_ulid{static_cast<std::uint64_t>(wall.now_ns()) ^
+                       reinterpret_cast<std::uintptr_t>(this)};
+  boot_nonce_ = boot_ulid.next();
   tel_.initial_equity_micro = cfg_.rules.initial_balance;
   tel_.equity_micro = cfg_.rules.initial_balance;
   tel_.balance_micro = cfg_.rules.initial_balance;
@@ -410,6 +526,17 @@ void SessionController::kill_and_flatten(std::string reason) {
 }
 
 void SessionController::run_sim_loop_(StartSessionRequest req, std::string params_path) {
+  struct SimRunningGuard {
+    SessionController& self;
+    ~SimRunningGuard() {
+      {
+        std::lock_guard<std::mutex> lk(self.manual_mu_);
+        self.running_.store(false, std::memory_order_release);
+      }
+      self.reject_pending_manual_actions_("session ended before manual action executed");
+    }
+  } running_guard{*this};
+
   const auto coins = resolve_assets(req);
   const int max_per_asset = std::max(100, 200'000 / static_cast<int>(coins.size()));
   const int n_ticks = std::clamp(req.ticks, 100, std::min(100'000, max_per_asset));
@@ -493,7 +620,6 @@ void SessionController::run_sim_loop_(StartSessionRequest req, std::string param
       tel_.app_state = "HALTED";
       tel_.error_msg = "failed to load strategy for " + coin;
       ++telemetry_version_;
-      running_.store(false, std::memory_order_release);
       return;
     }
     strategies.emplace(coin, std::move(s));
@@ -584,12 +710,59 @@ void SessionController::run_sim_loop_(StartSessionRequest req, std::string param
     ++telemetry_version_;
   };
 
-  auto drain_sim_manual_actions = [&]() {
+  auto drain_sim_bus = [&]() {
+    bus.drain([&](core::Event& ev) {
+      std::visit(
+          [&](auto&& e) {
+            using T = std::decay_t<decltype(e)>;
+            if constexpr (std::is_same_v<T, schemas::v1::FillV1>) {
+              if (const auto sit = strategies.find(e.asset_base); sit != strategies.end()) {
+                sit->second->on_fill(e);
+              }
+            } else if constexpr (std::is_same_v<T, schemas::v1::PositionUpdateV1>) {
+              if (const auto sit = strategies.find(e.asset_base); sit != strategies.end()) {
+                sit->second->on_position(e);
+              }
+              if (e.quantity_nano == 0 && e.realized_pnl_micro != 0) {
+                engine.record_trade_outcome(e.realized_pnl_micro > 0, e.at_ns);
+              }
+            }
+          },
+          ev);
+    });
+  };
+
+  auto drain_sim_manual_actions = [&]() -> bool {
     auto pending = drain_manual_actions_();
-    if (pending.empty()) return;
+    if (pending.empty()) return false;
+    bool ran_any = false;
     for (auto& act : pending) {
+      struct FinishGuard {
+        std::shared_ptr<PendingManualAction>& a;
+        ~FinishGuard() {
+          a->finish({{"ok", false}, {"outcome", "error"}, {"error", "manual action aborted"}});
+        }
+      } fguard{act};
+
+      if (!act->try_begin()) continue;
+      if (kill_req_.load(std::memory_order_acquire)) {
+        act->finish({{"ok", false},
+                     {"outcome", "reject"},
+                     {"reason", "kill_switch_armed"},
+                     {"detail", "emergency kill triggered"}});
+        continue;
+      }
+      if (stop_req_.load(std::memory_order_acquire)) {
+        act->finish({{"ok", false},
+                     {"outcome", "reject"},
+                     {"reason", "state_not_live"},
+                     {"detail", "session stopping"}});
+        continue;
+      }
+      ran_any = true;
       if (act->type == PendingManualAction::Type::ClosePosition) {
         const auto rep = order_manager.close_position(account, act->close_asset);
+        drain_sim_bus();
         const std::string status_s = nlohmann::json(rep.status).get<std::string>();
         const bool ok = (rep.status == schemas::v1::ExecutionStatusV1::Filled ||
                          rep.status == schemas::v1::ExecutionStatusV1::PartiallyFilled ||
@@ -609,6 +782,19 @@ void SessionController::run_sim_loop_(StartSessionRequest req, std::string param
         });
       } else {
         auto intent = std::move(act->intent);
+        if (strategies.find(intent.asset_base) == strategies.end()) {
+          const std::string msg = "asset '" + intent.asset_base +
+                                  "' is not in active sim universe (" + join_csv(coins) + ")";
+          push_event_("warn", "Manual order rejected: " + msg);
+          act->finish({
+              {"ok", false},
+              {"outcome", "reject"},
+              {"reason", "invalid_intent"},
+              {"detail", msg},
+              {"asset", intent.asset_base},
+          });
+          continue;
+        }
         if (intent.intent_uuid.empty()) intent.intent_uuid = ulid.next();
         intent.emitted_at_ns = clock.now_ns();
         const auto decision = engine.evaluate(intent);
@@ -628,6 +814,7 @@ void SessionController::run_sim_loop_(StartSessionRequest req, std::string param
           ++orders_sent;
           const auto& cmd = *decision.command;
           const auto rep = order_manager.execute(cmd);
+          drain_sim_bus();
           const std::string status_s = nlohmann::json(rep.status).get<std::string>();
           const bool ok = (rep.status == schemas::v1::ExecutionStatusV1::Filled ||
                            rep.status == schemas::v1::ExecutionStatusV1::PartiallyFilled ||
@@ -638,7 +825,7 @@ void SessionController::run_sim_loop_(StartSessionRequest req, std::string param
           act->finish({
               {"ok", ok},
               {"outcome", out_s},
-              {"reason", rsn_s},
+              {"reason", ok ? rsn_s : status_s},
               {"exec_status", status_s},
               {"detail", rep.detail},
               {"asset", cmd.asset_base},
@@ -652,6 +839,7 @@ void SessionController::run_sim_loop_(StartSessionRequest req, std::string param
         }
       }
     }
+    return ran_any;
   };
 
   std::size_t idx = 0;
@@ -675,25 +863,7 @@ void SessionController::run_sim_loop_(StartSessionRequest req, std::string param
       const auto& t = ticks[idx];
       clock.set(t.at_ns);
       if (simulator.tick(t)) {
-        bus.drain([&](core::Event& ev) {
-          std::visit(
-              [&](auto&& e) {
-                using T = std::decay_t<decltype(e)>;
-                if constexpr (std::is_same_v<T, schemas::v1::FillV1>) {
-                  if (const auto sit = strategies.find(e.asset_base); sit != strategies.end()) {
-                    sit->second->on_fill(e);
-                  }
-                } else if constexpr (std::is_same_v<T, schemas::v1::PositionUpdateV1>) {
-                  if (const auto sit = strategies.find(e.asset_base); sit != strategies.end()) {
-                    sit->second->on_position(e);
-                  }
-                  if (e.quantity_nano == 0 && e.realized_pnl_micro != 0) {
-                    engine.record_trade_outcome(e.realized_pnl_micro > 0, e.at_ns);
-                  }
-                }
-              },
-              ev);
-        });
+        drain_sim_bus();
       }
 
       latest_prices[t.base] = t.mark_micro;
@@ -734,6 +904,7 @@ void SessionController::run_sim_loop_(StartSessionRequest req, std::string param
           if (d.outcome != schemas::v1::RiskOutcomeV1::Reject && d.command.has_value()) {
             ++orders_sent;
             order_manager.execute(*d.command);
+            drain_sim_bus();
           }
         }
       }
@@ -754,8 +925,6 @@ void SessionController::run_sim_loop_(StartSessionRequest req, std::string param
   publish_telemetry(idx, ticks[idx > 0 ? idx - 1 : 0].mark_micro);
   push_event_("info", "Sim session finished (" + std::to_string(idx) + " ticks, state=" +
                           app::to_string(sm.state()) + ")");
-  running_.store(false, std::memory_order_release);
-  reject_pending_manual_actions_("session ended before manual action executed");
 }
 
 #ifdef QUICKTRADE_HAS_HYPERLIQUID
@@ -765,7 +934,10 @@ void SessionController::run_hl_loop_(StartSessionRequest req,
   struct RunningResetGuard {
     SessionController& self;
     ~RunningResetGuard() {
-      self.running_.store(false, std::memory_order_release);
+      {
+        std::lock_guard<std::mutex> lk(self.manual_mu_);
+        self.running_.store(false, std::memory_order_release);
+      }
       self.reject_pending_manual_actions_("session ended before manual action executed");
     }
   } running_guard{*this};
@@ -793,7 +965,7 @@ void SessionController::run_hl_loop_(StartSessionRequest req,
     scfg.reconcile_ms = 10000;
     scfg.account_address = env_or_empty("HYPERLIQUID_ACCOUNT_ADDRESS");
     scfg.vault_address = env_or_empty("HYPERLIQUID_VAULT_ADDRESS");
-    scfg.assets = resolve_assets(req);
+    scfg.assets = resolve_assets(req, /*preserve_hl_case=*/true);
     scfg.strategy_name = req.strategy;
     scfg.params_path = std::move(params_path);
 
@@ -810,6 +982,7 @@ void SessionController::run_hl_loop_(StartSessionRequest req,
                       : venue::HyperliquidManualAction::Type::SubmitIntent;
         ha.intent = act->intent;
         ha.close_asset = act->close_asset;
+        ha.try_begin = [act]() { return act->try_begin(); };
         ha.complete = [act](venue::HyperliquidManualResult r) {
           act->finish({
               {"ok", r.ok},
@@ -1006,9 +1179,25 @@ std::pair<std::string, std::string> SessionController::status_json_with_etag() c
     cached_status_version_ = telemetry_version_;
     cached_status_running_ = cur_running;
   }
-  std::string etag =
-      "\"v" + std::to_string(cached_status_version_) + "-" + (cur_running ? "1" : "0") + "\"";
+  std::string etag = "\"" + boot_nonce_ + "-v" + std::to_string(cached_status_version_) + "-" +
+                     (cur_running ? "1" : "0") + "\"";
   return {cached_status_json_, std::move(etag)};
+}
+
+HttpReply SessionController::status_http_reply(std::string_view if_none_match) const {
+  std::lock_guard<std::mutex> sl(state_mu_);
+  const bool cur_running = running_.load(std::memory_order_acquire);
+  std::string etag = "\"" + boot_nonce_ + "-v" + std::to_string(telemetry_version_) + "-" +
+                     (cur_running ? "1" : "0") + "\"";
+  if (!if_none_match.empty() && if_none_match == etag) {
+    return HttpReply::not_modified(std::move(etag));
+  }
+  if (cached_status_version_ != telemetry_version_ || cached_status_running_ != cur_running) {
+    cached_status_json_ = build_status_json_locked_(cur_running).dump();
+    cached_status_version_ = telemetry_version_;
+    cached_status_running_ = cur_running;
+  }
+  return HttpReply::json(200, cached_status_json_, std::move(etag));
 }
 
 nlohmann::json SessionController::strategies_json() const {
@@ -1205,9 +1394,17 @@ nlohmann::json SessionController::run_backtest(const nlohmann::json& params) con
     }
   }
 
-  auto coins = resolve_assets(asset_helper);
+  auto coins = resolve_assets(asset_helper, /*preserve_hl_case=*/source != "synthetic");
   if (source != "synthetic" && coins.size() > 6) {
     coins.resize(6);
+  }
+  if (source != "synthetic") {
+    // Bound candle count & HTTP calls per timeframe so live fetch never exceeds ~25k ticks or 20s.
+    const int max_hours_for_iv = (interval == "1m")   ? 48
+                                 : (interval == "3m") ? 120
+                                 : (interval == "5m") ? 200
+                                                      : 504;
+    hours = std::clamp(hours, 6, max_hours_for_iv);
   }
   const int max_per_asset = std::max(400, 40'000 / static_cast<int>(coins.size()));
   ticks_n = std::clamp(ticks_n, 400, std::min(20'000, max_per_asset));
@@ -1239,17 +1436,24 @@ nlohmann::json SessionController::run_backtest(const nlohmann::json& params) con
     const std::int64_t end_ms = wall.now_ms();
     const std::int64_t start_ms = end_ms - static_cast<std::int64_t>(hours) * 3600LL * 1000LL;
     const bool use_mainnet = (source == "mainnet");
+    const auto fetch_deadline = Clock::now() + std::chrono::seconds(20);
+    constexpr std::size_t kMaxLiveBacktestTicks = 25'000;
     for (const auto& coin : coins) {
+      if (Clock::now() >= fetch_deadline) {
+        return {{"ok", false}, {"error", "Hyperliquid candle fetch exceeded 20s deadline"}};
+      }
       auto cres = venue::HyperliquidExecutor::fetch_candles(http, coin, interval, start_ms, end_ms,
-                                                            use_mainnet, /*timeout_ms=*/12000);
+                                                            use_mainnet, /*timeout_ms=*/6000);
       if (!cres.has_value()) {
         return {{"ok", false},
                 {"error", "Hyperliquid candle fetch failed for " + coin + ": " +
                               cres.error().message}};
       }
-      ticks.reserve(ticks.size() + cres->size());
+      std::size_t added_for_coin = 0;
+      ticks.reserve(std::min(kMaxLiveBacktestTicks, ticks.size() + cres->size()));
       for (const auto& c : *cres) {
-        if (c.close_micro <= 0) continue;
+        if (c.close_micro <= 0 || c.close_ms <= 0) continue;
+        if (ticks.size() >= kMaxLiveBacktestTicks) break;
         schemas::v1::TickV1 tk;
         tk.at_ns = c.close_ms * 1'000'000LL;
         tk.base = coin;
@@ -1257,6 +1461,12 @@ nlohmann::json SessionController::run_backtest(const nlohmann::json& params) con
         tk.bid_micro = c.close_micro;
         tk.ask_micro = c.close_micro;
         ticks.push_back(std::move(tk));
+        ++added_for_coin;
+      }
+      if (added_for_coin < 10) {
+        return {{"ok", false},
+                {"error", "insufficient Hyperliquid candles returned for coin '" + coin + "' (" +
+                              std::to_string(added_for_coin) + ")"}};
       }
     }
     if (ticks.size() < 40) {
@@ -1266,6 +1476,10 @@ nlohmann::json SessionController::run_backtest(const nlohmann::json& params) con
       if (a.at_ns != b.at_ns) return a.at_ns < b.at_ns;
       return a.base < b.base;
     });
+    const std::size_t min_bars_per_fold = std::max<std::size_t>(20, coins.size() * 20);
+    const int max_meaningful_folds =
+        static_cast<int>(std::max<std::size_t>(1, ticks.size() / min_bars_per_fold));
+    wf_folds = std::min(wf_folds, max_meaningful_folds);
 #else
     return {{"ok", false}, {"error", "Hyperliquid support not compiled for live candle backtest"}};
 #endif
@@ -1385,7 +1599,14 @@ nlohmann::json SessionController::preview_risk(const nlohmann::json& params) con
   const core::Money hwm = std::max(eq, snap_tel.hwm_micro);
   core::Money total_upnl = 0;
   for (const auto& p : snap_tel.open_positions) total_upnl += p.upnl_micro;
-  mirror.apply_account_update(eq - total_upnl, total_upnl, 0, 0, hwm);
+  // Preserve exact free_margin & isolated margin from live telemetry snapshot.
+  const core::Money balance =
+      is_running ? snap_tel.balance_micro : (eq - total_upnl);
+  const core::Money iso_margin =
+      is_running ? std::max<core::Money>(0, eq - balance - total_upnl) : 0;
+  const core::Money cross_margin =
+      is_running ? std::max<core::Money>(0, eq - iso_margin - snap_tel.free_margin_micro) : 0;
+  mirror.apply_account_update(balance, total_upnl, iso_margin, cross_margin, hwm);
   for (const auto& p : snap_tel.open_positions) {
     account::Position pos;
     pos.id = core::PositionId{"preview-" + p.asset};
@@ -1410,12 +1631,27 @@ nlohmann::json SessionController::preview_risk(const nlohmann::json& params) con
   rules.drawdown_type = "static";
 
   app::StateMachine sm;
-  sm.transition(app::AppState::Reconciling);
-  sm.transition(app::AppState::Live);
-  if (is_running) {
-    if (snap_tel.app_state == "BLIND") sm.transition(app::AppState::Blind);
-    else if (snap_tel.app_state == "FLATTENING") sm.transition(app::AppState::Flattening);
-    else if (snap_tel.app_state == "HALTED") sm.transition(app::AppState::Halted);
+  if (!is_running) {
+    sm.transition(app::AppState::Reconciling);
+    sm.transition(app::AppState::Live);
+  } else {
+    if (snap_tel.app_state == "RECONCILING") {
+      sm.transition(app::AppState::Reconciling);
+    } else if (snap_tel.app_state == "LIVE") {
+      sm.transition(app::AppState::Reconciling);
+      sm.transition(app::AppState::Live);
+    } else if (snap_tel.app_state == "BLIND") {
+      sm.transition(app::AppState::Reconciling);
+      sm.transition(app::AppState::Live);
+      sm.transition(app::AppState::Blind);
+    } else if (snap_tel.app_state == "FLATTENING") {
+      sm.transition(app::AppState::Reconciling);
+      sm.transition(app::AppState::Live);
+      sm.transition(app::AppState::Flattening);
+    } else if (snap_tel.app_state == "HALTED") {
+      sm.transition(app::AppState::Halted);
+    }
+    // "STARTING" remains in initial AppState::Starting (rejects entries).
   }
 
   risk::RateLimiter rate(cfg_.limits.normal_rate_per_min, cfg_.limits.reserved_rate_per_min, wall);
@@ -1446,9 +1682,11 @@ nlohmann::json SessionController::preview_risk(const nlohmann::json& params) con
                            .max_portfolio_open_risk_bps = cfg_.limits.max_portfolio_open_risk_bps,
                            .loss_streak_trigger = cfg_.limits.loss_streak_trigger,
                            .loss_streak_cooldown_s = cfg_.limits.loss_streak_cooldown_s});
-  // Derive daily_snapshot consistent with current daily_headroom.
+  // Derive daily_snapshot consistent with current daily_headroom (preserving exhausted 0 headroom).
   const core::Money daily_hr =
-      snap_tel.daily_headroom_micro > 0 ? snap_tel.daily_headroom_micro : rules.max_daily_loss_abs;
+      (!is_running && snap_tel.daily_limit_micro == 0)
+          ? rules.max_daily_loss_abs
+          : std::clamp<core::Money>(snap_tel.daily_headroom_micro, 0, rules.max_daily_loss_abs);
   const core::Money daily_used = std::max<core::Money>(0, rules.max_daily_loss_abs - daily_hr);
   engine.set_daily_snapshot(eq + daily_used);
   if (is_running && snap_tel.consecutive_losses > 0 && snap_tel.cooldown_remaining_s > 0) {
@@ -1462,7 +1700,19 @@ nlohmann::json SessionController::preview_risk(const nlohmann::json& params) con
 
   intent.intent_uuid = ulid.next();
   intent.emitted_at_ns = now_ns;
-  const auto decision = engine.evaluate(intent);
+  auto decision = engine.evaluate(intent);
+  if (is_running && decision.outcome != schemas::v1::RiskOutcomeV1::Reject) {
+    const bool in_session_assets =
+        std::find(snap_tel.assets.begin(), snap_tel.assets.end(), intent.asset_base) !=
+        snap_tel.assets.end();
+    if (!in_session_assets) {
+      decision.outcome = schemas::v1::RiskOutcomeV1::Reject;
+      decision.reason = schemas::v1::RiskReasonV1::InvalidIntent;
+      decision.detail = "asset '" + intent.asset_base + "' not in active session universe (" +
+                        snap_tel.asset + ")";
+      decision.command.reset();
+    }
+  }
 
   const auto asnap = mirror.snapshot();
   const core::Money overall_hr =
@@ -1534,10 +1784,11 @@ nlohmann::json SessionController::submit_manual_order(const nlohmann::json& para
   if (!parsed.has_value()) {
     return {{"ok", false}, {"http_status", 400}, {"error", err}};
   }
-  if (!running_.load(std::memory_order_acquire)) {
+  ComputeSlotGuard manual_slot(manual_in_flight_, kMaxConcurrentManual);
+  if (!manual_slot.acquired) {
     return {{"ok", false},
-            {"http_status", 409},
-            {"error", "no active session running; start a Sim or Hyperliquid session first"}};
+            {"http_status", 429},
+            {"error", "another manual order/close is in flight; try again shortly"}};
   }
 
   auto act = std::make_shared<PendingManualAction>();
@@ -1546,35 +1797,58 @@ nlohmann::json SessionController::submit_manual_order(const nlohmann::json& para
   {
     std::lock_guard<std::mutex> lk(manual_mu_);
     if (!running_.load(std::memory_order_acquire)) {
-      return {{"ok", false}, {"http_status", 409}, {"error", "session is no longer running"}};
+      return {{"ok", false},
+              {"http_status", 409},
+              {"error", "no active session running; start a Sim or Hyperliquid session first"}};
     }
-    if (manual_queue_.size() >= 16) {
+    if (manual_queue_.size() >= 8) {
       return {{"ok", false}, {"http_status", 429}, {"error", "manual order queue full"}};
     }
     manual_queue_.push_back(act);
   }
 
   std::unique_lock<std::mutex> ul(act->mu);
-  if (!act->cv.wait_for(ul, std::chrono::seconds(5), [&] { return act->done; })) {
+  act->cv.wait_for(ul, std::chrono::seconds(5),
+                   [&] { return act->state == PendingManualAction::State::Done; });
+  if (act->state == PendingManualAction::State::Done) {
+    return act->response;
+  }
+  if (act->state == PendingManualAction::State::Pending) {
+    // Atomically cancel before returning 503 so this stale order can NEVER execute later.
+    act->state = PendingManualAction::State::Cancelled;
+    ul.unlock();
+    {
+      std::lock_guard<std::mutex> lk(manual_mu_);
+      manual_queue_.erase(std::remove(manual_queue_.begin(), manual_queue_.end(), act),
+                          manual_queue_.end());
+    }
     return {{"ok", false},
             {"http_status", 503},
-            {"error", "timed out waiting for session loop to process manual order"}};
+            {"error", "timed out waiting for session loop (order cancelled, not submitted)"}};
   }
-  return act->response;
+  // Already InFlight: wait briefly for execution result so caller gets truthful outcome.
+  if (act->cv.wait_for(ul, std::chrono::seconds(6),
+                       [&] { return act->state == PendingManualAction::State::Done; })) {
+    return act->response;
+  }
+  return {{"ok", false},
+          {"http_status", 503},
+          {"error", "order still in flight at venue; check RISK/WAL status before retrying"}};
 }
 
 nlohmann::json SessionController::close_single_position(const nlohmann::json& params) {
-  if (!params.is_object()) {
-    return {{"ok", false}, {"http_status", 400}, {"error", "close body must be a JSON object"}};
+  if (!params.is_object() || !params.contains("asset") || !params["asset"].is_string()) {
+    return {{"ok", false}, {"http_status", 400}, {"error", "close body must contain string 'asset'"}};
   }
-  std::string asset = params.value("asset", std::string{});
-  while (!asset.empty() && std::isspace(static_cast<unsigned char>(asset.front()))) asset.erase(0, 1);
-  while (!asset.empty() && std::isspace(static_cast<unsigned char>(asset.back()))) asset.pop_back();
+  std::string asset = normalize_hl_symbol(params["asset"].get<std::string>(), true);
   if (!is_safe_asset_symbol(asset)) {
     return {{"ok", false}, {"http_status", 400}, {"error", "invalid asset symbol"}};
   }
-  if (!running_.load(std::memory_order_acquire)) {
-    return {{"ok", false}, {"http_status", 409}, {"error", "no active session running"}};
+  ComputeSlotGuard manual_slot(manual_in_flight_, kMaxConcurrentManual);
+  if (!manual_slot.acquired) {
+    return {{"ok", false},
+            {"http_status", 429},
+            {"error", "another manual order/close is in flight; try again shortly"}};
   }
 
   auto act = std::make_shared<PendingManualAction>();
@@ -1583,21 +1857,39 @@ nlohmann::json SessionController::close_single_position(const nlohmann::json& pa
   {
     std::lock_guard<std::mutex> lk(manual_mu_);
     if (!running_.load(std::memory_order_acquire)) {
-      return {{"ok", false}, {"http_status", 409}, {"error", "session is no longer running"}};
+      return {{"ok", false}, {"http_status", 409}, {"error", "no active session running"}};
     }
-    if (manual_queue_.size() >= 16) {
+    if (manual_queue_.size() >= 8) {
       return {{"ok", false}, {"http_status", 429}, {"error", "manual action queue full"}};
     }
     manual_queue_.push_back(act);
   }
 
   std::unique_lock<std::mutex> ul(act->mu);
-  if (!act->cv.wait_for(ul, std::chrono::seconds(5), [&] { return act->done; })) {
+  act->cv.wait_for(ul, std::chrono::seconds(5),
+                   [&] { return act->state == PendingManualAction::State::Done; });
+  if (act->state == PendingManualAction::State::Done) {
+    return act->response;
+  }
+  if (act->state == PendingManualAction::State::Pending) {
+    act->state = PendingManualAction::State::Cancelled;
+    ul.unlock();
+    {
+      std::lock_guard<std::mutex> lk(manual_mu_);
+      manual_queue_.erase(std::remove(manual_queue_.begin(), manual_queue_.end(), act),
+                          manual_queue_.end());
+    }
     return {{"ok", false},
             {"http_status", 503},
-            {"error", "timed out waiting for session loop to close position"}};
+            {"error", "timed out waiting for session loop (close cancelled)"}};
   }
-  return act->response;
+  if (act->cv.wait_for(ul, std::chrono::seconds(6),
+                       [&] { return act->state == PendingManualAction::State::Done; })) {
+    return act->response;
+  }
+  return {{"ok", false},
+          {"http_status", 503},
+          {"error", "close still in flight at venue; check RISK status"}};
 }
 
 nlohmann::json SessionController::run_quick_benchmark() const {
@@ -1668,11 +1960,7 @@ nlohmann::json SessionController::run_hl_info_check(bool mainnet) const {
 HttpReply SessionController::handle_request(const HttpRequest& req,
                                             std::string_view dashboard_html) {
   if (req.method == "GET" && req.path == "/api/status") {
-    auto [body, etag] = status_json_with_etag();
-    if (!req.if_none_match.empty() && req.if_none_match == etag) {
-      return HttpReply::not_modified(std::move(etag));
-    }
-    return HttpReply::json(200, std::move(body), std::move(etag));
+    return status_http_reply(req.if_none_match);
   }
   if (req.method == "GET" && req.path == "/api/strategies") {
     return HttpReply::json(200, strategies_json().dump());

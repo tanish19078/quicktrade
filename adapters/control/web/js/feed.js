@@ -40,7 +40,7 @@ const INTERVAL_MS = {
 
 export async function fetchCandles(coin, interval = '15m', bars = 180, forceRefresh = false) {
   const iv = INTERVAL_MS[interval] ? interval : '15m';
-  const key = `${coin}|${iv}`;
+  const key = `${coin}|${iv}|${bars}`;
   const cached = candleCache.get(key);
   if (!forceRefresh && cached && (Date.now() - cached.ts) < CANDLE_TTL_MS) {
     return cached.data.map((c) => ({ ...c }));

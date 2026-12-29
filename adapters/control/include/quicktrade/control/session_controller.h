@@ -58,6 +58,7 @@ class SessionController {
   nlohmann::json status_json() const;
   std::string status_json_string() const;
   std::pair<std::string, std::string> status_json_with_etag() const;
+  HttpReply status_http_reply(std::string_view if_none_match) const;
   nlohmann::json strategies_json() const;
   nlohmann::json journal_json(std::size_t limit = 80) const;
   nlohmann::json run_backtest(const nlohmann::json& params) const;
@@ -144,21 +145,29 @@ class SessionController {
 
   struct PendingManualAction {
     enum class Type { SubmitIntent, ClosePosition };
+    enum class State { Pending, InFlight, Done, Cancelled };
     Type type{Type::SubmitIntent};
     schemas::v1::IntentV1 intent;
     std::string close_asset;
 
     std::mutex mu;
     std::condition_variable cv;
-    bool done{false};
+    State state{State::Pending};
     nlohmann::json response;
+
+    bool try_begin() {
+      std::lock_guard<std::mutex> lk(mu);
+      if (state != State::Pending) return false;
+      state = State::InFlight;
+      return true;
+    }
 
     void finish(nlohmann::json resp) {
       {
         std::lock_guard<std::mutex> lk(mu);
-        if (done) return;
+        if (state == State::Done || state == State::Cancelled) return;
         response = std::move(resp);
-        done = true;
+        state = State::Done;
       }
       cv.notify_all();
     }
@@ -184,6 +193,8 @@ class SessionController {
   std::atomic<bool> stop_req_{false};
   std::atomic<bool> kill_req_{false};
   mutable std::atomic<int> compute_in_flight_{0};
+  mutable std::atomic<int> manual_in_flight_{0};
+  std::string boot_nonce_;
 
   nlohmann::json build_status_json_locked_(bool is_running) const;
 

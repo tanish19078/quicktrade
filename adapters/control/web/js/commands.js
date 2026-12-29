@@ -128,16 +128,18 @@ export function executeCommand(raw, hooks = {}) {
 
   // BT args e.g. "BT WF 4", "BT MAINNET 15M 168", "BT ADAPTIVE 4000"
   if (t0 === 'BT') {
+    const BT_INTERVALS = new Set(['1m', '3m', '5m', '15m', '30m', '1h', '4h']);
     const extra = {};
     for (let i = 1; i < tokens.length; i++) {
-      const tk = tokens[i].toUpperCase();
+      const rawTok = tokens[i];
+      const tk = rawTok.toUpperCase();
       if (tk === 'MAINNET' || tk === 'REAL') {
         extra.source = 'mainnet';
       } else if (tk === 'TESTNET') {
         extra.source = 'testnet';
       } else if (tk === 'SYNTH' || tk === 'SYNTHETIC') {
         extra.source = 'synthetic';
-      } else if (INTERVAL_MAP[tk]) {
+      } else if (INTERVAL_MAP[tk] && BT_INTERVALS.has(INTERVAL_MAP[tk])) {
         extra.interval = INTERVAL_MAP[tk];
       } else if (tk === 'WF' && tokens[i + 1]) {
         extra.walk_forward = Math.max(1, Math.min(8, parseInt(tokens[++i], 10) || 4));
@@ -149,8 +151,8 @@ export function executeCommand(raw, hooks = {}) {
         else extra.ticks = Math.max(400, Math.min(20000, val));
       } else if (['ALL', 'ADAPTIVE', 'MOMENTUM', 'DONCHIAN', 'DONCHIAN_BREAKOUT', 'RANGE_MR', 'MA_CROSS'].includes(tk)) {
         extra.strategy = (tk === 'DONCHIAN') ? 'donchian_breakout' : tk.toLowerCase();
-      } else if (tk.includes(',')) {
-        extra.assets = tk;
+      } else if (rawTok.includes(',')) {
+        extra.assets = rawTok.split(',').map((s) => normalizeCoin(s)).filter(Boolean).join(',');
       }
     }
     extra.autoRun = true;

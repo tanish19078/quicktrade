@@ -417,13 +417,7 @@ function mountFundPanel(container, panel) {
     `;
   }
 
-  const onClick = async (e) => {
-    const closeCoin = e.target.closest('[data-port-close]')?.dataset.portClose;
-    if (closeCoin) {
-      e.stopPropagation();
-      await qtApi.closePosition(closeCoin);
-      return;
-    }
+  const onClick = (e) => {
     const row = e.target.closest('tr[data-coin]');
     if (row) state.setPanelSecurity(panel.id, row.dataset.coin);
   };
@@ -478,13 +472,7 @@ function mountMostPanel(container, panel) {
     `;
   }
 
-  const onClick = async (e) => {
-    const closeCoin = e.target.closest('[data-port-close]')?.dataset.portClose;
-    if (closeCoin) {
-      e.stopPropagation();
-      await qtApi.closePosition(closeCoin);
-      return;
-    }
+  const onClick = (e) => {
     const row = e.target.closest('tr[data-coin]');
     if (row) state.setPanelSecurity(panel.id, row.dataset.coin);
   };
@@ -969,6 +957,7 @@ function mountCorrPanel(container, panel) {
   let basket = 'BTC,ETH,SOL,HYPE,ARB,DOGE,SUI,AVAX';
   let interval = '1h';
   let loading = false;
+  let runSeq = 0;
   let matrix = null;
   let errMsg = '';
   let disposed = false;
@@ -994,6 +983,7 @@ function mountCorrPanel(container, panel) {
 
   function corrBg(r, diag) {
     if (diag) return '#1c2436';
+    if (r === null || !Number.isFinite(r)) return '#090b10';
     if (r >= 0.75) return 'rgba(255, 67, 61, 0.42)';
     if (r >= 0.45) return 'rgba(255, 160, 40, 0.28)';
     if (r <= -0.35) return 'rgba(86, 200, 255, 0.30)';
@@ -1030,7 +1020,7 @@ function mountCorrPanel(container, panel) {
               <td class="num cyan bold">${annVol[i].toFixed(0)}%</td>
               ${coins.map((_, j) => {
                 const v = corr[i][j];
-                return `<td class="num mono" style="background:${corrBg(v, i === j)}">${v.toFixed(2)}</td>`;
+                return `<td class="num mono ${v === null ? 'muted' : ''}" style="background:${corrBg(v, i === j)}">${v === null ? '—' : v.toFixed(2)}</td>`;
               }).join('')}
             </tr>
           `).join('')}
@@ -1040,6 +1030,8 @@ function mountCorrPanel(container, panel) {
   }
 
   async function compute() {
+    if (loading) return;
+    const seq = ++runSeq;
     basket = coinsIn.value.trim() || 'BTC,ETH,SOL,HYPE';
     interval = ivSel.value || '1h';
     const reqCoins = [...new Set(basket.split(',').map((s) => normalizeCoin(s)).filter(Boolean))].slice(0, 10);
@@ -1068,19 +1060,17 @@ function mountCorrPanel(container, panel) {
           }
         })
       );
-      if (disposed) return;
+      if (disposed || seq !== runSeq) return;
 
       const valid = series.filter((s) => s.rets.size >= 10);
       if (valid.length < 2) {
         errMsg = 'Could not load enough Mainnet candles for selected basket';
-        loading = false;
-        renderBody();
         return;
       }
 
       const barsPerYear = interval === '15m' ? 35040 : interval === '4h' ? 2190 : 8760;
       const n = valid.length;
-      const corr = Array.from({ length: n }, () => new Array(n).fill(0));
+      const corr = Array.from({ length: n }, () => new Array(n).fill(null));
       const annVol = new Array(n).fill(0);
 
       for (let i = 0; i < n; i++) {
@@ -1097,7 +1087,7 @@ function mountCorrPanel(container, panel) {
               ys.push(valid[j].rets.get(ts));
             }
           }
-          let r = 0;
+          let r = null;
           if (xs.length >= 5) {
             const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
             const my = ys.reduce((a, b) => a + b, 0) / ys.length;
@@ -1108,7 +1098,8 @@ function mountCorrPanel(container, panel) {
               vx += dx * dx;
               vy += dy * dy;
             }
-            r = (vx > 0 && vy > 0) ? cov / Math.sqrt(vx * vy) : 0;
+            const denom = Math.sqrt(vx) * Math.sqrt(vy);
+            r = denom > 0 ? Math.max(-1, Math.min(1, cov / denom)) : 0;
           }
           corr[i][j] = r;
           corr[j][i] = r;
@@ -1116,9 +1107,9 @@ function mountCorrPanel(container, panel) {
       }
       matrix = { coins: valid.map((v) => v.coin), corr, annVol };
     } catch (err) {
-      if (!disposed) errMsg = err.message || 'Correlation fetch failed';
+      if (!disposed && seq === runSeq) errMsg = err.message || 'Correlation fetch failed';
     } finally {
-      if (!disposed) {
+      if (!disposed && seq === runSeq) {
         loading = false;
         renderBody();
       }

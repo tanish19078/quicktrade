@@ -282,6 +282,7 @@ function mountBookPanel(container, panel) {
       <span class="amber bold">${esc(panel.sec)} L2 BOOK</span>
       <span id="bk-spread" class="mono muted">Subscribing to Mainnet l2Book + trades...</span>
       <span class="bar-spacer"></span>
+      <span class="muted">CLICK PX &rarr; TRADE</span>
       <span class="pill pill-cyan">MAINNET L2 WS</span>
     </div>
     <div class="book-grid" style="padding:4px">
@@ -319,7 +320,7 @@ function mountBookPanel(container, panel) {
     ladderEl.innerHTML = `
       <div>
         ${bRows.map((r) => `
-          <div class="depth-row">
+          <div class="depth-row clickable" data-fill-px="${r.px}" data-fill-side="bid" title="Click to load ${fmtPrice(r.px)} into TRADE ticket" style="cursor:pointer">
             <div class="depth-bar bid" style="width:${((r.cum / maxCum) * 100).toFixed(1)}%"></div>
             <span class="muted">${r.sz.toFixed(3)}</span>
             <span class="up bold">${fmtPrice(r.px)}</span>
@@ -328,7 +329,7 @@ function mountBookPanel(container, panel) {
       </div>
       <div>
         ${aRows.map((r) => `
-          <div class="depth-row">
+          <div class="depth-row clickable" data-fill-px="${r.px}" data-fill-side="ask" title="Click to load ${fmtPrice(r.px)} into TRADE ticket" style="cursor:pointer">
             <div class="depth-bar ask" style="width:${((r.cum / maxCum) * 100).toFixed(1)}%"></div>
             <span class="dn bold">${fmtPrice(r.px)}</span>
             <span class="muted">${r.sz.toFixed(3)}</span>
@@ -348,6 +349,16 @@ function mountBookPanel(container, panel) {
     `).join('') || `<div class="muted" style="padding:6px">Waiting for live Mainnet prints...</div>`;
   }
 
+  const onLadderClick = (e) => {
+    const row = e.target.closest('[data-fill-px]');
+    if (!row) return;
+    const px = Number(row.dataset.fillPx);
+    if (px > 0) {
+      state.emit('book:price', { coin: panel.sec, px, side: row.dataset.fillSide || '' });
+    }
+  };
+  ladderEl.addEventListener('click', onLadderClick);
+
   const throttledBook = throttle(renderBook, 120);
   const offBook = hlWs.subscribe({ type: 'l2Book', coin: panel.sec }, throttledBook);
   const offTrades = hlWs.subscribe({ type: 'trades', coin: panel.sec }, (batch) => {
@@ -364,6 +375,7 @@ function mountBookPanel(container, panel) {
       throttledBook.cancel();
       offBook();
       offTrades();
+      ladderEl.removeEventListener('click', onLadderClick);
       container.classList.remove('flush');
     },
   };

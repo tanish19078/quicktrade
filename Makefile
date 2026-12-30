@@ -1,4 +1,4 @@
-.PHONY: configure build test sim bench serve backtest hl-info hl-info-mainnet hl-ws hl-ws-mainnet hl-dry-run clean \
+.PHONY: configure build test sim bench serve backtest paper-hl hl-info hl-info-mainnet hl-ws hl-ws-mainnet hl-dry-run clean \
         kill-switch-drill simulator-drill strategy-sim hyperliquid-test control-test format tidy
 
 BUILD_DIR ?= build
@@ -66,6 +66,9 @@ hl-ws: build
 
 hl-ws-mainnet: build
 	$(BUILD_DIR)/apps/agent/quicktrade_agent --hl-ws-check --mainnet --asset $(ASSET)
+
+paper-hl: build
+	$(BUILD_DIR)/apps/agent/quicktrade_agent --paper-hl --assets $(ASSET) --strategy $(STRATEGY)
 
 hl-dry-run: build
 	$(BUILD_DIR)/apps/agent/quicktrade_agent --live-hl --dry-run --asset $(ASSET) --strategy $(STRATEGY)

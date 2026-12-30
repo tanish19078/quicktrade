@@ -44,6 +44,7 @@ export function buildSuggestions(raw) {
     { cmd: 'KILL', key: 'KILL', tag: 'DANGER', desc: 'Trigger emergency kill-switch & flatten all positions' },
     { cmd: 'STOP', key: 'STOP', tag: 'ENGINE', desc: 'Stop active QuickTrade session cleanly' },
     { cmd: 'BT MAINNET 15M 168', key: 'BT MAINNET', tag: 'ENGINE', desc: 'Walk-forward backtest on REAL Hyperliquid Mainnet candles' },
+    { cmd: 'PAPER BTC,ETH,SOL', key: 'PAPER', tag: 'ENGINE', desc: 'Launch zero-key live Mainnet paper-trading session setup' },
     { cmd: 'BT WF 4', key: 'BT WF 4', tag: 'ENGINE', desc: 'Run 4-fold parallel walk-forward backtest across strategies' },
     { cmd: 'BTC BUY', key: '<COIN> BUY/SELL', tag: 'ENGINE', desc: 'Open Risk-Gated Order Ticket pre-filled for Long or Short' },
     { cmd: 'MCHK', key: 'MCHK', tag: 'ENGINE', desc: 'Run Hyperliquid Mainnet migration readiness checklist' },
@@ -157,6 +158,16 @@ export function executeCommand(raw, hooks = {}) {
     }
     extra.autoRun = true;
     state.setPanelFunction(active.id, 'BT', extra);
+    return true;
+  }
+
+  // Shorthand PAPER [ASSETS] -> STRAT panel pre-configured in Paper Mainnet mode
+  if (t0 === 'PAPER') {
+    const extra = { mode: 'paper' };
+    if (tokens[1]) {
+      extra.assets = tokens[1].split(',').map((s) => normalizeCoin(s)).filter(Boolean).join(',');
+    }
+    state.setPanelFunction(active.id, 'STRAT', extra);
     return true;
   }
 

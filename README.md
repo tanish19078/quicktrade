@@ -86,13 +86,13 @@ ctest --test-dir build --output-on-failure
 | `QUICKTRADE_ENABLE_HYPERLIQUID` | `ON` | Build `quicktrade_hyperliquid` when `CURL` + `OpenSSL` are found |
 | `QUICKTRADE_ENABLE_CONTROL` | `ON` | Build zero-dep loopback HTTP control plane & one-click web UI (`--serve`) |
 
-Convenience shortcuts via [Makefile](Makefile) (`make test`, `make bench`, `make serve`, `make sim`, `make backtest`, `make hl-info`, `make hl-ws`) and [Dockerfile](Dockerfile) (`docker build -t quicktrade .`) are also included.
+Convenience shortcuts via [Makefile](Makefile) (`make test`, `make bench`, `make serve`, `make sim`, `make backtest`, `make paper-hl`, `make hl-info`, `make hl-ws`) and [Dockerfile](Dockerfile) (`docker build -t quicktrade .`) are also included.
 
 ## QuickTrade Bloomberg-Style Web Terminal (`--serve`)
 
 Launch the zero-bundler, loopback-only (`127.0.0.1:8080`, CSRF & DNS-rebinding guarded) QuickTrade Terminal combining:
-- **Public Hyperliquid Mainnet Market Plane (Browser-Direct, Zero Keys):** Multi-sector live perp monitor (`MON`), high-DPI candlesticks with `MA/BOLL/RSI` + live QuickTrade Entry/Stop/Breakeven overlays (`GP`), live Mainnet L2 orderbook depth + tape (`BOOK`), funding history (`FUND`), 24H movers (`MOST`), sector heatmap (`IMAP`), expression screener (`EQS`), security specs (`DES`), public wallet inspector (`PORT`), live return correlation & realized vol matrix (`CORR`), watchlist (`W`), and live price alerts (`ALRT`) across 7 layouts (`1`, `2`, `1+2`, `4`, `TOP`, `6`, `FREE`), link groups (`A/B/C`), and `<GO>` command autocomplete.
-- **Native C++20 Survival & Execution Plane (Loopback `127.0.0.1`):** Risk-gated manual bracket order ticket with live C++20 `RiskEngine` pre-trade preview & single-position close (`TRADE`), survival risk cockpit with `StateMachine` stepper, 70% kill-switch trip meters, Portfolio Open Heat, and drawdown throttle (`RISK`), strategy/session launcher with Mainnet execution double-lock (`STRAT`), 4-thread parallel walk-forward backtest lab over **real Hyperliquid Mainnet candles** or synthetic regimes (`BT`), read-only SQLite WAL crash-recovery inspector (`WAL`), live equity & drawdown curve (`PERF`), 50k-tick throughput benchmark (`BENCH`), fixed-point sizing/1.2R breakeven calculator (`CALC`), Mainnet migration readiness checklist (`MCHK`), conditional `ETag`/`304` zero-idle telemetry polling, and instant **Emergency KILL & FLATTEN**.
+- **Public Hyperliquid Mainnet Market Plane (Browser-Direct, Zero Keys):** Multi-sector live perp monitor (`MON`), high-DPI candlesticks with `MA/BOLL/RSI` + live QuickTrade Entry/Stop/Breakeven overlays (`GP`), clickable live Mainnet L2 orderbook depth + tape (`BOOK`, click any price row to fill `TRADE`), funding history (`FUND`), 24H movers (`MOST`), sector heatmap (`IMAP`), expression screener (`EQS`), security specs (`DES`), public wallet inspector (`PORT`), live return correlation & realized vol matrix (`CORR`), watchlist (`W`), and live price alerts (`ALRT`) across 7 layouts (`1`, `2`, `1+2`, `4`, `TOP`, `6`, `FREE`), link groups (`A/B/C`), and `<GO>` command autocomplete.
+- **Native C++20 Survival & Execution Plane (Loopback `127.0.0.1`):** Zero-key live **Paper Mainnet** trading (`PAPER MAINNET` / `--paper-hl`) streaming real Hyperliquid Mainnet WebSocket prices + 1m candle warmup straight through `RiskEngine` + `ExchangeSimulator`, risk-gated manual bracket order ticket with live C++20 `RiskEngine` pre-trade preview & single-position close (`TRADE`), survival risk cockpit with `StateMachine` stepper, 70% kill-switch trip meters, Portfolio Open Heat, and drawdown throttle (`RISK`), strategy/session launcher with Mainnet execution double-lock (`STRAT`), 4-thread parallel walk-forward backtest lab over **real Hyperliquid Mainnet candles** or synthetic regimes with CSV/JSON export (`BT`), read-only SQLite WAL crash-recovery inspector with CSV/JSON export (`WAL`), live equity & drawdown curve (`PERF`), 50k-tick throughput benchmark (`BENCH`), fixed-point sizing/1.2R breakeven calculator (`CALC`), Mainnet migration readiness checklist (`MCHK`), conditional `ETag`/`304` zero-idle telemetry polling, and instant **Emergency KILL & FLATTEN**.
 
 ```powershell
 # Windows (PowerShell): builds if needed, launches server, and opens browser
@@ -149,9 +149,10 @@ Launch the zero-bundler, loopback-only (`127.0.0.1:8080`, CSRF & DNS-rebinding g
 - **Hard mainnet guard**: defaults to **Testnet** (`https://api.hyperliquid-testnet.xyz` / `wss://api.hyperliquid-testnet.xyz/ws`) and refuses **Mainnet** unless BOTH `--mainnet` AND `--i-understand-mainnet` (or `QUICKTRADE_ALLOW_MAINNET=1`) are supplied.
 
 ```bash
-# 1. Read-only Hyperliquid Testnet REST & WebSocket smoke checks (no key required)
-./build/apps/agent/quicktrade_agent --hl-info-check
-./build/apps/agent/quicktrade_agent --hl-ws-check --assets BTC,ETH,SOL
+# 1. Read-only Hyperliquid Mainnet/Testnet REST, WebSocket & Zero-Key Paper Mainnet (no key required)
+./build/apps/agent/quicktrade_agent --hl-info-check --mainnet
+./build/apps/agent/quicktrade_agent --hl-ws-check --mainnet --assets BTC,ETH,SOL
+./build/apps/agent/quicktrade_agent --paper-hl --assets BTC,ETH,SOL --strategy adaptive
 
 # 2. Testnet dry-run: live multi-asset WebSocket feed + account reconcile + full EIP-712 signing, zero POST /exchange
 export HYPERLIQUID_PRIVATE_KEY="0x..."

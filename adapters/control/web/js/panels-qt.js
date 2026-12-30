@@ -19,6 +19,31 @@ export function setLivePriceResolver(fn) {
   livePriceResolver = fn;
 }
 
+function downloadBlob(filename, content, mime) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function csvCell(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : '';
+  let s = v === null || v === undefined ? '' : String(v);
+  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function formatModeLabel(s) {
+  if (!s) return 'IDLE';
+  if (s.mode === 'paper') return s.paper_mainnet === false ? 'PAPER·TESTNET' : 'PAPER·MAINNET';
+  return String(s.mode || 'idle').toUpperCase();
+}
+
 function getRefPrice(coin) {
   // During an active offline Sim session, use the Sim session's synthetic mark price
   // so pre-filled order tickets match simulator execution prices instead of live Mainnet.
@@ -126,7 +151,7 @@ function mountRiskPanel(container, panel, ctx) {
         </div>
         <div class="kpi-card">
           <div class="kpi-lbl">SESSION / STREAK</div>
-          <div class="kpi-val">${esc(String(s.mode || 'idle').toUpperCase())} · ${esc(s.strategy)}</div>
+          <div class="kpi-val">${esc(formatModeLabel(s))} · ${esc(s.strategy)}</div>
           <div class="kpi-sub">
             W/L ${num(s.wins)}/${num(s.losses)} · BE ${num(s.breakeven_moves)}
             ${s.cooldown_remaining_s > 0 ? ` · <span class="dn">CD ${s.cooldown_remaining_s}s</span>` : ` · L-STRK ${num(s.consecutive_losses)}`}
@@ -222,14 +247,16 @@ function mountRiskPanel(container, panel, ctx) {
 // ---------------------------------------------------------------------------
 // 2. STRAT <GO> — Session Launcher & Strategy Switcher
 // ---------------------------------------------------------------------------
-function mountStratPanel(container) {
+function mountStratPanel(container, panel) {
   let form = {
-    mode: 'sim',
-    strategy: 'adaptive',
-    assets: 'BTC,ETH,SOL',
+    mode: panel.params?.mode || 'paper',
+    strategy: panel.params?.strategy || 'adaptive',
+    assets: panel.params?.assets || 'BTC,ETH,SOL',
     ticks: 4000,
     seed: 7,
     step_delay_ms: 30,
+    paper_mainnet: true,
+    warmup_candles: true,
     dry_run: true,
     mainnet: false,
   };
@@ -246,9 +273,14 @@ function mountStratPanel(container) {
       : [{ name: 'adaptive' }, { name: 'momentum' }, { name: 'donchian_breakout' }, { name: 'range_mr' }, { name: 'ma_cross' }];
     const mainnetAllowed = Boolean(cfg?.mainnet_allowed);
     const hlCompiled = cfg?.hyperliquid_compiled !== false;
+    if (!hlCompiled && form.mode === 'paper') form.mode = 'sim';
     const keyReady = Boolean(cfg?.hyperliquid_key_configured);
     const lim = cfg?.limits || {};
     const rules = cfg?.rules || {};
+
+    const startLabel = form.mode === 'paper'
+      ? `START PAPER (${form.paper_mainnet ? 'MAINNET' : 'TESTNET'} FEED)`
+      : `START ${form.mode.toUpperCase()} SESSION`;
 
     container.innerHTML = `
       <div class="sec-hdr">
@@ -256,12 +288,25 @@ function mountStratPanel(container) {
         <span class="pill ${mainnetAllowed ? 'pill-err' : 'pill-ok'}">${mainnetAllowed ? 'MAINNET EXEC UNLOCKED' : 'MAINNET EXEC LOCKED'}</span>
       </div>
       <div class="btn-row" style="margin-bottom:6px">
+        <button class="kbtn ${form.mode === 'paper' ? 'kbtn-amber' : ''}" data-mode="paper" ${hlCompiled ? '' : 'disabled'}>PAPER MAINNET (LIVE FEED, 0 KEYS)</button>
         <button class="kbtn ${form.mode === 'sim' ? 'kbtn-amber' : ''}" data-mode="sim">OFFLINE SIMULATOR</button>
         <button class="kbtn ${form.mode === 'hyperliquid' ? 'kbtn-amber' : ''}" data-mode="hyperliquid" ${hlCompiled ? '' : 'disabled'}>HYPERLIQUID PERPS L1</button>
         <span class="bar-spacer"></span>
         <button class="kbtn kbtn-fn" data-act="hl-check-main">CHECK HL MAINNET /INFO</button>
         <button class="tbtn" data-act="hl-check-test">CHECK TESTNET</button>
       </div>
+
+      ${form.mode === 'paper' ? `
+        <div class="kpi-card" style="margin-bottom:6px">
+          <div class="btn-row">
+            <label class="up bold"><input type="checkbox" id="st-paper-main" ${form.paper_mainnet ? 'checked' : ''} /> MAINNET PUBLIC WS FEED (wss://api.hyperliquid.xyz/ws)</label>
+            <label style="margin-left:10px"><input type="checkbox" id="st-warmup" ${form.warmup_candles ? 'checked' : ''} /> WARMUP 1M CANDLES (pre-fill PriceRing)</label>
+          </div>
+          <div class="kpi-sub" style="margin-top:4px">
+            <span class="cyan">Zero private keys · Zero /exchange posts · Full C++20 RiskEngine + 1.2R BE/Trail + ExchangeSimulator on live Hyperliquid prices (matches GP &amp; BOOK 1:1)</span>
+          </div>
+        </div>
+      ` : ''}
 
       ${form.mode === 'hyperliquid' ? `
         <div class="kpi-card" style="margin-bottom:6px">
@@ -306,7 +351,7 @@ function mountStratPanel(container) {
       </div>
 
       <div class="btn-row" style="margin-bottom:6px">
-        <button class="kbtn kbtn-green" data-act="start" ${s?.running ? 'disabled' : ''}>START ${esc(form.mode.toUpperCase())} SESSION</button>
+        <button class="kbtn kbtn-green" data-act="start" ${s?.running ? 'disabled' : ''}>${esc(startLabel)}</button>
         <button class="kbtn kbtn-red" data-act="stop" ${s?.running ? '' : 'disabled'}>STOP SESSION</button>
         <span id="st-feedback" class="mono ${feedback.startsWith('ERR') ? 'dn' : 'up'}">${esc(feedback)}</span>
       </div>
@@ -344,6 +389,10 @@ function mountStratPanel(container) {
     if (sd) form.seed = Math.max(1, parseInt(sd.value, 10) || 7);
     const dl = container.querySelector('#st-delay');
     if (dl) form.step_delay_ms = Math.max(0, parseInt(dl.value, 10) || 0);
+    const pm = container.querySelector('#st-paper-main');
+    if (pm) form.paper_mainnet = pm.checked;
+    const wu = container.querySelector('#st-warmup');
+    if (wu) form.warmup_candles = wu.checked;
     const dr = container.querySelector('#st-dryrun');
     if (dr) form.dry_run = dr.checked;
     const mn = container.querySelector('#st-mainnet');
@@ -377,7 +426,7 @@ function mountStratPanel(container) {
     if (act === 'start') {
       feedback = 'Starting...';
       render();
-      const res = await qtApi.startSession({
+      const payload = {
         mode: form.mode,
         strategy: form.strategy,
         asset: form.assets,
@@ -385,9 +434,12 @@ function mountStratPanel(container) {
         seed: form.seed,
         step_delay_ms: form.step_delay_ms,
         ticks_per_step: 25,
-        dry_run: form.dry_run,
-        mainnet: form.mainnet,
-      });
+        dry_run: form.mode === 'paper' ? true : form.dry_run,
+        mainnet: form.mode === 'hyperliquid' ? form.mainnet : false,
+        paper_mainnet: form.paper_mainnet,
+        warmup_candles: form.warmup_candles,
+      };
+      const res = await qtApi.startSession(payload);
       feedback = res.ok ? `Started ${form.mode} (${form.strategy} on ${form.assets})` : `ERR: ${res.error}`;
       render();
     } else if (act === 'stop') {
@@ -537,7 +589,11 @@ function mountBacktestPanel(container, panel) {
       ${result ? `
         <div class="sec-hdr">
           <span>${esc(String(result.source || 'synthetic').toUpperCase())} ${result.hours ? `(${esc(result.interval)} · ${num(result.hours)}h) ` : ''}· ${esc((result.assets || []).join(','))} · ${num(result.ticks).toLocaleString()} TICKS · ${num(result.walk_forward)}x WF</span>
-          <span class="up">${num(result.elapsed_ms).toFixed(1)} ms (4-THREAD C++20)</span>
+          <span class="btn-row">
+            <span class="up">${num(result.elapsed_ms).toFixed(1)} ms (4-THREAD C++20)</span>
+            <button id="bt-exp-csv" class="tbtn">EXPORT CSV</button>
+            <button id="bt-exp-json" class="tbtn">EXPORT JSON</button>
+          </span>
         </div>
         <table class="dt">
           <thead>
@@ -551,6 +607,31 @@ function mountBacktestPanel(container, panel) {
         </table>
       ` : `<div class="muted" style="padding:12px">Click <strong>RUN PARALLEL BT</strong> (or type <code>BT MAINNET 15M 168 &lt;GO&gt;</code>) to run K-fold walk-forward validation on real Hyperliquid Mainnet candles or offline synthetic regimes.</div>`}
     `;
+
+    resEl.querySelector('#bt-exp-json')?.addEventListener('click', () => {
+      if (!result) return;
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      downloadBlob(`quicktrade-bt-${result.source || 'run'}-${stamp}.json`, JSON.stringify(result, null, 2), 'application/json');
+    });
+    resEl.querySelector('#bt-exp-csv')?.addEventListener('click', () => {
+      if (!result?.results?.length) return;
+      const hdr = ['strategy', 'source', 'interval', 'assets', 'ticks', 'net_pnl_usd', 'net_return_pct', 'max_dd_usd', 'sharpe', 'profit_factor', 'win_rate_pct', 'trades', 'wins', 'losses', 'breakeven_moves', 'funding_usd', 'wf_survived', 'wf_folds', 'halted'];
+      const lines = [hdr.join(',')];
+      const assetsStr = (result.assets || []).join('|');
+      for (const r of result.results) {
+        lines.push([
+          r.strategy, result.source || '', result.interval || '', assetsStr, num(r.ticks),
+          num(r.net_pnl_usd), num(r.net_return_pct), num(r.max_dd_usd), num(r.sharpe),
+          num(r.profit_factor), num(r.win_rate_pct), num(r.trades), num(r.wins), num(r.losses),
+          num(r.breakeven_moves), num(r.funding_usd),
+          r.walk_forward ? num(r.walk_forward.folds_survived) : '',
+          r.walk_forward ? num(r.walk_forward.folds_requested) : '',
+          Boolean(r.halted),
+        ].map(csvCell).join(','));
+      }
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      downloadBlob(`quicktrade-bt-${result.source || 'run'}-${stamp}.csv`, `${lines.join('\r\n')}\r\n`, 'text/csv;charset=utf-8');
+    });
   }
 
   function syncFields() {
@@ -609,7 +690,9 @@ function mountWalPanel(container) {
   container.innerHTML = `
     <div class="ctrl-bar" style="border:1px solid var(--border);margin-bottom:6px">
       <button id="wal-refresh" class="kbtn kbtn-amber">REFRESH WAL</button>
-      <input id="wal-filter" class="qt-input" placeholder="Filter events (kind / payload)..." style="width:220px" />
+      <input id="wal-filter" class="qt-input" placeholder="Filter events (kind / payload)..." style="width:200px" />
+      <button id="wal-exp-csv" class="tbtn" disabled>EXPORT CSV</button>
+      <button id="wal-exp-json" class="tbtn" disabled>EXPORT JSON</button>
       <span class="bar-spacer"></span>
       <span id="wal-db-meta" class="muted"></span>
     </div>
@@ -617,6 +700,8 @@ function mountWalPanel(container) {
   `;
 
   const btnRefresh = container.querySelector('#wal-refresh');
+  const btnCsv = container.querySelector('#wal-exp-csv');
+  const btnJson = container.querySelector('#wal-exp-json');
   const filterIn = container.querySelector('#wal-filter');
   const metaEl = container.querySelector('#wal-db-meta');
   const bodyEl = container.querySelector('#wal-body');
@@ -637,6 +722,9 @@ function mountWalPanel(container) {
       btnRefresh.disabled = loading;
       btnRefresh.textContent = loading ? 'LOADING...' : 'REFRESH WAL';
     }
+    const canExport = Boolean(data?.ok);
+    if (btnCsv) btnCsv.disabled = !canExport;
+    if (btnJson) btnJson.disabled = !canExport;
     if (metaEl) {
       metaEl.innerHTML = `DB: ${esc(data?.path || 'logs/journal.db')} ${data ? (data.exists ? '<span class="up">[FOUND]</span>' : '<span class="amber">[NO FILE YET]</span>') : ''}`;
     }
@@ -694,6 +782,24 @@ function mountWalPanel(container) {
   }
 
   btnRefresh.addEventListener('click', refresh);
+  btnJson?.addEventListener('click', () => {
+    if (!data?.ok) return;
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    downloadBlob(`quicktrade-wal-${stamp}.json`, JSON.stringify(data, null, 2), 'application/json');
+  });
+  btnCsv?.addEventListener('click', () => {
+    if (!data?.ok) return;
+    const evs = (data.events || []).filter((e) =>
+      !filter || `${e.kind} ${e.payload}`.toLowerCase().includes(filter.toLowerCase())
+    );
+    const lines = ['id,ts_utc,kind,payload'];
+    for (const e of evs) {
+      const iso = e.ts_s ? new Date(e.ts_s * 1000).toISOString() : '';
+      lines.push([num(e.id), iso, e.kind || '', e.payload || ''].map(csvCell).join(','));
+    }
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    downloadBlob(`quicktrade-wal-events-${stamp}.csv`, `${lines.join('\r\n')}\r\n`, 'text/csv;charset=utf-8');
+  });
   filterIn.addEventListener('input', (e) => {
     filter = e.target.value;
     renderBody();
@@ -1223,7 +1329,7 @@ function mountTradePanel(container, panel) {
     const s = qtApi.status;
     const running = Boolean(s?.running);
     const st = s?.app_state || 'IDLE';
-    pillEl.textContent = running ? `${String(s.mode || '').toUpperCase()} · ${st}` : 'NO ACTIVE SESSION';
+    pillEl.textContent = running ? `${formatModeLabel(s)} · ${st}` : 'NO ACTIVE SESSION';
     pillEl.className = `pill ${running && st === 'LIVE' ? 'pill-ok' : running ? 'pill-warn' : 'pill-muted'}`;
 
     const rejected = !lastPreview || !lastPreview.ok || lastPreview.outcome === 'reject';
@@ -1401,11 +1507,35 @@ function mountTradePanel(container, panel) {
     }
   });
 
+  const offBookPx = state.on('book:price', ({ coin, px }) => {
+    if (disposed || coin !== panel.sec || !(px > 0)) return;
+    const p = px >= 100 ? 2 : px >= 1 ? 4 : 6;
+    const prevEntry = Number(entryIn.value) || px;
+    const prevStop = Number(stopIn.value) || 0;
+    const prevDistPct = (prevEntry > 0 && prevStop > 0)
+      ? Math.min(0.15, Math.max(0.002, Math.abs(prevEntry - prevStop) / prevEntry))
+      : 0.015;
+    entryIn.value = Number(px.toFixed(p));
+    const newStop = px * (side === 'long' ? 1 - prevDistPct : 1 + prevDistPct);
+    stopIn.value = Number(newStop.toFixed(p));
+    if (tpIn.value.trim().length) {
+      const prevTp = Number(tpIn.value) || 0;
+      const oldGap = Math.abs(prevEntry - prevStop);
+      const rMult = (oldGap > 0 && prevTp > 0) ? Math.min(10, Math.max(1, Math.abs(prevTp - prevEntry) / oldGap)) : 3;
+      const newGap = Math.abs(px - newStop);
+      tpIn.value = Number((side === 'long' ? px + newGap * rMult : Math.max(0.0001, px - newGap * rMult)).toFixed(p));
+    }
+    resEl.textContent = `Loaded ${fmtPrice(px)} from BOOK`;
+    resEl.className = 'mono cyan';
+    schedulePreview();
+  });
+
   return {
     dispose() {
       disposed = true;
       if (previewTimer) clearTimeout(previewTimer);
       off();
+      offBookPx();
       container.removeEventListener('click', onClick);
     },
   };
@@ -1504,13 +1634,15 @@ function mountMchkPanel(container, panel) {
     container.innerHTML = `
       <div class="ctrl-bar" style="border:1px solid var(--border);margin-bottom:6px">
         <button id="mchk-rerun" class="kbtn kbtn-amber" ${running ? 'disabled' : ''}>${running ? 'RUNNING DIAGNOSTICS...' : 'RE-RUN MAINNET PREFLIGHT'}</button>
+        <button id="mchk-paper" class="kbtn kbtn-green" ${qtApi.status?.running ? 'disabled' : ''}>START PAPER MAINNET (BTC,ETH,SOL)</button>
         <button id="mchk-bt" class="kbtn kbtn-fn">RUN 72H REAL MAINNET BACKTEST</button>
-        <button id="mchk-strat" class="tbtn">OPEN SESSION LAUNCHER</button>
+        <button id="mchk-strat" class="tbtn">SESSION LAUNCHER</button>
         <span class="bar-spacer"></span>
         <span class="pill ${failN > 0 ? 'pill-err' : passN === checks.length && checks.length ? 'pill-ok' : 'pill-warn'}">
           ${checks.length ? `${passN}/${checks.length} GREEN` : 'CHECKING...'}
         </span>
       </div>
+      <div id="mchk-paper-msg" class="mono" style="margin-bottom:4px"></div>
       <table class="dt">
         <thead><tr><th>GATE</th><th>STATUS</th><th>DIAGNOSTIC DETAIL</th></tr></thead>
         <tbody>
@@ -1526,13 +1658,31 @@ function mountMchkPanel(container, panel) {
       <div class="sec-hdr"><span>RECOMMENDED MAINNET CUTOVER SEQUENCE</span></div>
       <div class="kpi-card mono" style="line-height:1.55">
         <div>1. Run <strong>BT MAINNET 15M 168</strong> to verify all strategies survive real recent Hyperliquid Mainnet volatility.</div>
-        <div>2. Create a trade-only Hyperliquid <strong>API Agent Wallet</strong> (no withdraw permission) and set <code>HYPERLIQUID_PRIVATE_KEY</code> + <code>HYPERLIQUID_ACCOUNT_ADDRESS</code>.</div>
-        <div>3. Start terminal in dry-run Mainnet first: <code>quicktrade_agent --serve --mainnet --i-understand-mainnet</code> and run <strong>STRAT &lt;GO&gt;</strong> with <strong>DRY-RUN</strong> checked.</div>
-        <div>4. Verify EIP-712 signing, WS reconnect, and <code>WAL &lt;GO&gt;</code> checkpoints before unchecking DRY-RUN with small capital.</div>
+        <div>2. Soak-test live Mainnet price action with ZERO keys using <strong>PAPER MAINNET</strong> (<code>STRAT &lt;GO&gt;</code> or <code>quicktrade_agent --paper-hl --assets BTC,ETH,SOL</code>) + test manual <code>TRADE &lt;GO&gt;</code> brackets and <code>GP</code> overlays.</div>
+        <div>3. Create a trade-only Hyperliquid <strong>API Agent Wallet</strong> (no withdraw permission) and set <code>HYPERLIQUID_PRIVATE_KEY</code> + <code>HYPERLIQUID_ACCOUNT_ADDRESS</code>.</div>
+        <div>4. Start dry-run Mainnet first: <code>quicktrade_agent --serve --mainnet --i-understand-mainnet</code>, verify EIP-712 signing &amp; <code>WAL &lt;GO&gt;</code> checkpoints, then uncheck DRY-RUN with small capital.</div>
       </div>
     `;
 
     container.querySelector('#mchk-rerun')?.addEventListener('click', runDiagnostics);
+    container.querySelector('#mchk-paper')?.addEventListener('click', async () => {
+      const msgEl = container.querySelector('#mchk-paper-msg');
+      if (msgEl) { msgEl.textContent = 'Starting Paper Mainnet (BTC,ETH,SOL)...'; msgEl.className = 'mono amber'; }
+      const res = await qtApi.startSession({
+        mode: 'paper',
+        strategy: 'adaptive',
+        asset: 'BTC,ETH,SOL',
+        paper_mainnet: true,
+        warmup_candles: true,
+        dry_run: true,
+        mainnet: false,
+      });
+      if (disposed) return;
+      if (msgEl) {
+        msgEl.textContent = res.ok ? 'Paper Mainnet LIVE on BTC,ETH,SOL (zero keys, zero real funds)' : `ERR: ${res.error}`;
+        msgEl.className = `mono ${res.ok ? 'up bold' : 'dn bold'}`;
+      }
+    });
     container.querySelector('#mchk-bt')?.addEventListener('click', () => {
       state.setPanelFunction(panel.id, 'BT', { source: 'mainnet', interval: '15m', hours: 72, walk_forward: 4, autoRun: true });
     });
@@ -1541,8 +1691,12 @@ function mountMchkPanel(container, panel) {
     });
   }
 
+  const offStatus = qtApi.on('status', () => {
+    const btn = container.querySelector('#mchk-paper');
+    if (btn) btn.disabled = Boolean(qtApi.status?.running);
+  });
   runDiagnostics();
-  return { dispose() { disposed = true; } };
+  return { dispose() { disposed = true; offStatus(); } };
 }
 
 export function registerQuickTradePanels(register) {

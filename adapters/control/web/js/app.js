@@ -228,7 +228,10 @@ function updateEngineBadges() {
 
   const st = s.app_state || 'IDLE';
   if (engEl) {
-    engEl.textContent = `ENGINE: ${st}${s.running ? ` (${String(s.mode).toUpperCase()})` : ''}`;
+    const modeTag = s.mode === 'paper'
+      ? (s.paper_mainnet === false ? 'PAPER·TESTNET' : 'PAPER·MAINNET')
+      : String(s.mode || '').toUpperCase();
+    engEl.textContent = `ENGINE: ${st}${s.running ? ` (${modeTag})` : ''}`;
     engEl.className = `pill ${st === 'LIVE' ? 'pill-ok' : st === 'BLIND' ? 'pill-warn' : st === 'HALTED' || st === 'FLATTENING' ? 'pill-err' : 'pill-muted'}`;
   }
   if (stQt) {

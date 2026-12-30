@@ -33,7 +33,7 @@ export const FUNCTION_CATALOG = [
   // QuickTrade native C++20 engine functions
   { fn: 'TRADE', group: 'ENGINE', title: 'Risk-Gated Order Ticket',     desc: 'Manual Long/Short bracket ticket via C++20 RiskEngine preview' },
   { fn: 'RISK',  group: 'ENGINE', title: 'Survival Risk Cockpit',       desc: 'StateMachine, 70% Kill meters, Open Heat, Throttle, Positions' },
-  { fn: 'STRAT', group: 'ENGINE', title: 'Session & Strategy Launcher', desc: 'Start/Stop Sim or Hyperliquid sessions & test Mainnet /info' },
+  { fn: 'STRAT', group: 'ENGINE', title: 'Session & Strategy Launcher', desc: 'Start/Stop Paper Mainnet (0 keys), Sim, or Hyperliquid sessions' },
   { fn: 'BT',    group: 'ENGINE', title: 'Parallel Backtest Lab',       desc: 'Real Mainnet candle & synthetic K-fold walk-forward lab' },
   { fn: 'WAL',   group: 'ENGINE', title: 'SQLite WAL Recovery Audit',   desc: 'Crash-recovery HWM, daily baseline, trailing stops & event log' },
   { fn: 'PERF',  group: 'ENGINE', title: 'Live Equity & Drawdown',      desc: 'High-DPI equity curve, HWM line & underwater drawdown' },

@@ -52,10 +52,14 @@ struct HyperliquidSessionSnapshot {
   std::uint64_t ticks{0};
   int orders_sent{0};
   int fills{0};
+  int closes{0};
+  int wins{0};
+  int losses{0};
   int stops_amended{0};
   core::Money equity_micro{0};
   core::Money balance_micro{0};
   core::Money hwm_micro{0};
+  core::Money max_dd_micro{0};
   core::Money free_margin_micro{0};
   core::Money exposure_notional_micro{0};
   core::Money daily_headroom_micro{0};

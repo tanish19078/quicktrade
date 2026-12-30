@@ -640,4 +640,29 @@ TEST(ControlApiTest, PreTradeRiskPreviewAndRiskGatedManualOrderLifecycle) {
   ctrl.stop_session();
 }
 
+TEST(ControlApiTest, PaperModeValidatesStrategyAndRespectsLiveMainnetGuard) {
+  SessionController ctrl(make_test_config(), /*allow_mainnet=*/false);
+
+  // Unknown strategy rejected with 400 (without needing HYPERLIQUID_PRIVATE_KEY).
+  const auto bad_strat = ctrl.handle_request(
+      {"POST", "/api/start", "",
+       R"({"mode":"paper","strategy":"no_such_strat","asset":"BTC","paper_mainnet":true})"},
+      kDashboardHtml);
+  EXPECT_EQ(bad_strat.status, 400);
+  EXPECT_EQ(bad_strat.body.find("HYPERLIQUID_PRIVATE_KEY"), std::string::npos);
+
+  // Attempting to pass real-money mainnet:true while allow_mainnet=false is STILL blocked with 403.
+  const auto blocked_mainnet = ctrl.handle_request(
+      {"POST", "/api/start", "",
+       R"({"mode":"paper","strategy":"adaptive","asset":"BTC","mainnet":true})"},
+      kDashboardHtml);
+  EXPECT_EQ(blocked_mainnet.status, 403);
+
+  // Unknown mode rejected with 400 mentioning 'paper'.
+  const auto bad_mode = ctrl.handle_request(
+      {"POST", "/api/start", "", R"({"mode":"bogus"})"}, kDashboardHtml);
+  EXPECT_EQ(bad_mode.status, 400);
+  EXPECT_NE(bad_mode.body.find("paper"), std::string::npos);
+}
+
 }  // namespace

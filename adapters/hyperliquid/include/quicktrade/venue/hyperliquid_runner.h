@@ -44,6 +44,16 @@ class HyperliquidRunner {
                                int hours,
                                const std::string& out_csv);
 
+  // Run zero-key live paper trading on real Hyperliquid public WebSocket feeds (Mainnet default).
+  static int run_paper(const config::RuntimeConfig& cfg,
+                       bool mainnet,
+                       std::string_view assets_csv,
+                       std::string_view strategy_name,
+                       std::string_view params_path,
+                       std::string_view journal_path,
+                       int max_ticks = 0,
+                       bool warmup_candles = true);
+
   // Run live/dry-run session. Returns 0 on clean shutdown, non-zero on error or kill-switch trip.
   int run();
 

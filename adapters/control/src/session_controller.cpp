@@ -39,6 +39,7 @@
 #include "quicktrade/venue/http_transport.h"
 #include "quicktrade/venue/hyperliquid_crypto.h"
 #include "quicktrade/venue/hyperliquid_executor.h"
+#include "quicktrade/venue/hyperliquid_paper_session.h"
 #include "quicktrade/venue/hyperliquid_session.h"
 #include "quicktrade/venue/ws_client.h"
 #endif
@@ -426,9 +427,9 @@ core::Result<bool> SessionController::start_session(const StartSessionRequest& r
     worker_.join();
   }
 
-  if (req.mode != "sim" && req.mode != "hyperliquid") {
+  if (req.mode != "sim" && req.mode != "paper" && req.mode != "hyperliquid") {
     return core::make_error(core::Error::Code::ParseError,
-                            "invalid mode: expected 'sim' or 'hyperliquid'");
+                            "invalid mode: expected 'sim', 'paper', or 'hyperliquid'");
   }
   if (req.mainnet && !allow_mainnet_) {
     return core::make_error(
@@ -444,6 +445,13 @@ core::Result<bool> SessionController::start_session(const StartSessionRequest& r
                             "unknown or invalid strategy: " + req.strategy);
   }
 
+  if (req.mode == "paper") {
+#ifndef QUICKTRADE_HAS_HYPERLIQUID
+    return core::make_error(core::Error::Code::ConfigError,
+                            "Hyperliquid support was not compiled into this binary");
+#endif
+  }
+
   std::string priv_hex;
   if (req.mode == "hyperliquid") {
 #ifdef QUICKTRADE_HAS_HYPERLIQUID
@@ -451,7 +459,7 @@ core::Result<bool> SessionController::start_session(const StartSessionRequest& r
     if (priv_hex.empty()) {
       return core::make_error(
           core::Error::Code::ConfigError,
-          "HYPERLIQUID_PRIVATE_KEY env var not set (use Sim mode or set key for Hyperliquid)");
+          "HYPERLIQUID_PRIVATE_KEY env var not set (use Sim/Paper mode or set key for Hyperliquid)");
     }
     auto signer_check = venue::HyperliquidSigner::from_hex_key(priv_hex);
     if (!signer_check.has_value()) {
@@ -464,7 +472,7 @@ core::Result<bool> SessionController::start_session(const StartSessionRequest& r
 #endif
   }
 
-  const auto coins = resolve_assets(req);
+  const auto coins = resolve_assets(req, /*preserve_hl_case=*/req.mode != "sim");
   const std::string coins_csv = join_csv(coins);
   const int max_per_asset = std::max(100, 200'000 / static_cast<int>(coins.size()));
   const int n_ticks = std::clamp(req.ticks, 100, std::min(100'000, max_per_asset));
@@ -476,8 +484,9 @@ core::Result<bool> SessionController::start_session(const StartSessionRequest& r
     tel_.strategy = probe->name();
     tel_.asset = coins_csv;
     tel_.assets = coins;
-    tel_.dry_run = req.dry_run;
-    tel_.mainnet = req.mainnet;
+    tel_.dry_run = (req.mode == "paper") ? true : req.dry_run;
+    tel_.mainnet = (req.mode == "hyperliquid") ? req.mainnet : false;
+    tel_.paper_mainnet = req.paper_mainnet;
     tel_.app_state = "STARTING";
     tel_.total_ticks =
         (req.mode == "sim") ? static_cast<std::uint64_t>(n_ticks) * coins.size() : 0;
@@ -488,13 +497,22 @@ core::Result<bool> SessionController::start_session(const StartSessionRequest& r
   kill_req_.store(false, std::memory_order_release);
   running_.store(true, std::memory_order_release);
 
+  const std::string mode_badge =
+      (req.mode == "hyperliquid")
+          ? (req.dry_run ? ", DRY-RUN" : ", LIVE")
+          : (req.mode == "paper"
+                 ? (req.paper_mainnet ? ", HL MAINNET FEED · ZERO KEYS"
+                                      : ", HL TESTNET FEED · ZERO KEYS")
+                 : "");
   push_event_("info", "Starting " + req.mode + " session (" + probe->name() + " on " +
-                          coins_csv +
-                          (req.mode == "hyperliquid" ? (req.dry_run ? ", DRY-RUN" : ", LIVE") : "") +
-                          ")");
+                          coins_csv + mode_badge + ")");
 
   if (req.mode == "sim") {
     worker_ = std::thread([this, req, params_path] { run_sim_loop_(req, params_path); });
+  } else if (req.mode == "paper") {
+#ifdef QUICKTRADE_HAS_HYPERLIQUID
+    worker_ = std::thread([this, req, params_path] { run_paper_loop_(req, params_path); });
+#endif
   } else {
 #ifdef QUICKTRADE_HAS_HYPERLIQUID
     worker_ = std::thread([this, req, params_path, priv = std::move(priv_hex)]() mutable {
@@ -928,6 +946,136 @@ void SessionController::run_sim_loop_(StartSessionRequest req, std::string param
 }
 
 #ifdef QUICKTRADE_HAS_HYPERLIQUID
+void SessionController::run_paper_loop_(StartSessionRequest req, std::string params_path) {
+  struct RunningResetGuard {
+    SessionController& self;
+    ~RunningResetGuard() {
+      {
+        std::lock_guard<std::mutex> lk(self.manual_mu_);
+        self.running_.store(false, std::memory_order_release);
+      }
+      self.reject_pending_manual_actions_("session ended before manual action executed");
+    }
+  } running_guard{*this};
+
+  try {
+    venue::CurlHttpTransport http;
+    venue::TlsWsTransport ws;
+    core::SystemClock clock;
+
+    venue::HyperliquidPaperConfig pcfg;
+    pcfg.mainnet = req.paper_mainnet;
+    pcfg.warmup_candles = req.warmup_candles;
+    pcfg.seed = req.seed;
+    pcfg.assets = resolve_assets(req, /*preserve_hl_case=*/true);
+    pcfg.strategy_name = req.strategy;
+    pcfg.params_path = std::move(params_path);
+    pcfg.journal_path = ":memory:";
+
+    venue::HyperliquidSessionCallbacks cbs;
+    cbs.on_event = [this](std::string_view level, std::string_view msg) {
+      push_event_(std::string(level), std::string(msg));
+    };
+    cbs.drain_manual_actions = [this](std::vector<venue::HyperliquidManualAction>& out) {
+      auto pending = drain_manual_actions_();
+      for (auto& act : pending) {
+        venue::HyperliquidManualAction ha;
+        ha.type = (act->type == PendingManualAction::Type::ClosePosition)
+                      ? venue::HyperliquidManualAction::Type::ClosePosition
+                      : venue::HyperliquidManualAction::Type::SubmitIntent;
+        ha.intent = act->intent;
+        ha.close_asset = act->close_asset;
+        ha.try_begin = [act]() { return act->try_begin(); };
+        ha.complete = [act](venue::HyperliquidManualResult r) {
+          act->finish({
+              {"ok", r.ok},
+              {"outcome", std::move(r.outcome)},
+              {"reason", std::move(r.reason)},
+              {"exec_status", std::move(r.exec_status)},
+              {"detail", std::move(r.detail)},
+              {"asset", act->type == PendingManualAction::Type::ClosePosition
+                            ? act->close_asset
+                            : act->intent.asset_base},
+              {"qty", core::format_qty_nano(r.qty_nano)},
+              {"avg_fill_usd", micro_to_usd(r.avg_fill_micro)},
+          });
+        };
+        out.push_back(std::move(ha));
+      }
+    };
+    cbs.on_telemetry = [this](const venue::HyperliquidSessionSnapshot& s) {
+      std::lock_guard<std::mutex> sl(state_mu_);
+      tel_.app_state = app::to_string(s.app_state);
+      tel_.kill_switch_armed =
+          s.kill_switch_armed || kill_req_.load(std::memory_order_acquire);
+      if (s.kill_switch_armed && !s.kill_reason.empty()) tel_.kill_reason = s.kill_reason;
+      tel_.ws_connected = s.ws_connected;
+      tel_.ws_reconnects = s.ws_reconnects;
+      tel_.ticks = s.ticks;
+      tel_.orders_sent = s.orders_sent;
+      tel_.fills = s.fills;
+      tel_.closes = s.closes;
+      tel_.wins = s.wins;
+      tel_.losses = s.losses;
+      tel_.breakeven_moves = s.stops_amended;
+      if (tel_.initial_equity_micro == 0 && s.equity_micro > 0) {
+        tel_.initial_equity_micro = s.equity_micro;
+      }
+      tel_.equity_micro = s.equity_micro;
+      tel_.balance_micro = s.balance_micro;
+      tel_.hwm_micro = s.hwm_micro;
+      tel_.max_dd_micro = std::max(tel_.max_dd_micro, s.max_dd_micro);
+      tel_.free_margin_micro = s.free_margin_micro;
+      tel_.exposure_notional_micro = s.exposure_notional_micro;
+      tel_.daily_limit_micro = s.daily_limit_micro;
+      tel_.overall_limit_micro = s.overall_limit_micro;
+      tel_.daily_headroom_micro = s.daily_headroom_micro;
+      tel_.overall_headroom_micro = s.overall_headroom_micro;
+      tel_.open_heat_micro = s.open_heat_micro;
+      tel_.open_heat_cap_micro = s.open_heat_cap_micro;
+      tel_.drawdown_throttle_bps = s.drawdown_throttle_bps;
+      tel_.consecutive_losses = s.consecutive_losses;
+      tel_.cooldown_remaining_s = s.cooldown_remaining_s;
+      tel_.last_price_micro = s.primary_price_micro;
+      tel_.asset_prices_micro = s.asset_prices_micro;
+      tel_.open_positions.clear();
+      for (const auto& p : s.open_positions) {
+        const bool be_armed =
+            p.stop_price > 0 &&
+            ((p.side == core::PositionSide::Long && p.stop_price >= p.entry_price) ||
+             (p.side == core::PositionSide::Short && p.stop_price <= p.entry_price));
+        tel_.open_positions.push_back({p.asset.base, std::string(core::to_string(p.side)),
+                                       p.quantity, p.entry_price, p.mark_price, p.unrealized_pnl,
+                                       p.stop_price, 0, be_armed, 0, p.open_heat_micro()});
+      }
+      if (s.equity_micro > 0 || s.primary_price_micro > 0) {
+        record_equity_point_(s.ticks, s.equity_micro, s.primary_price_micro);
+      }
+      ++telemetry_version_;
+    };
+
+    venue::HyperliquidPaperSession session(cfg_, std::move(pcfg), http, ws, clock, std::move(cbs));
+    const auto summary = session.run(stop_req_, kill_req_, [this]() {
+      std::lock_guard<std::mutex> sl(state_mu_);
+      return tel_.kill_reason;
+    });
+
+    if (!summary.ok && !summary.error.empty()) {
+      std::lock_guard<std::mutex> sl(state_mu_);
+      tel_.app_state = "HALTED";
+      tel_.error_msg = summary.error;
+      ++telemetry_version_;
+    }
+  } catch (const std::exception& e) {
+    QUICKTRADE_LOG_ERROR("Hyperliquid paper session terminated with exception: {}", e.what());
+    push_event_("error", std::string("Paper session exception: ") + e.what());
+    std::lock_guard<std::mutex> sl(state_mu_);
+    tel_.app_state = "HALTED";
+    tel_.error_msg = e.what();
+    ++telemetry_version_;
+  }
+}
+
 void SessionController::run_hl_loop_(StartSessionRequest req,
                                      std::string params_path,
                                      std::string priv_hex) {
@@ -1121,6 +1269,7 @@ nlohmann::json SessionController::build_status_json_locked_(bool is_running) con
       {"asset_prices", std::move(px_map)},
       {"dry_run", tel_.dry_run},
       {"mainnet", tel_.mainnet},
+      {"paper_mainnet", tel_.paper_mainnet},
       {"mainnet_allowed", allow_mainnet_},
       {"app_state", tel_.app_state},
       {"kill_switch_armed", tel_.kill_switch_armed},
@@ -2029,6 +2178,8 @@ HttpReply SessionController::handle_request(const HttpRequest& req,
         }
         sreq.dry_run = j.value("dry_run", sreq.dry_run);
         sreq.mainnet = j.value("mainnet", sreq.mainnet);
+        sreq.paper_mainnet = j.value("paper_mainnet", sreq.paper_mainnet);
+        sreq.warmup_candles = j.value("warmup_candles", sreq.warmup_candles);
         sreq.ticks = j.value("ticks", sreq.ticks);
         sreq.seed = j.value("seed", sreq.seed);
         sreq.ticks_per_step = j.value("ticks_per_step", sreq.ticks_per_step);

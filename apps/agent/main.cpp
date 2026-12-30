@@ -25,10 +25,10 @@ namespace {
 
 void usage() {
   std::cout <<
-      "usage: quicktrade_agent [--config PATH] [--sim | --bench | --serve | --live-hl | --hl-info-check | --hl-ws-check]\n"
+      "usage: quicktrade_agent [--config PATH] [--sim | --bench | --serve | --paper-hl | --live-hl | --hl-info-check | --hl-ws-check]\n"
       "                   [--ticks N] [--seed S] [--strategy NAME] [--params PATH]\n"
       "                   [--journal PATH] [--gen-sample TICKS OUT.csv]\n"
-      "                   [--port N] [--bind IP] [--dry-run] [--rest-only]\n"
+      "                   [--port N] [--bind IP] [--dry-run] [--rest-only] [--testnet-feed] [--no-warmup]\n"
       "                   [--mainnet --i-understand-mainnet] [--poll-ms N] [--max-polls N]\n"
       "                   [--ws-seconds N] [--asset COIN]\n"
       "\n"
@@ -51,6 +51,9 @@ void usage() {
       "  --hl-fetch-candles COINS INTERVAL HOURS OUT.csv\n"
       "                           Fetch real historical OHLCV candles to backtest CSV (no key required)\n"
       "  --ws-seconds N           Duration in seconds for --hl-ws-check (default: 6)\n"
+      "  --paper-hl               Zero-key live paper trading on real Hyperliquid WS feeds (Mainnet default)\n"
+      "  --testnet-feed           Use Hyperliquid Testnet public feed in --paper-hl mode\n"
+      "  --no-warmup              Skip 1m historical candle warmup in --paper-hl mode\n"
       "  --live-hl                Run live Hyperliquid Perps session (default: testnet + WebSocket)\n"
       "  --rest-only              Use REST polling instead of WebSocket in --live-hl mode\n"
       "  --dry-run                Sign Hyperliquid actions locally without POST /exchange\n"
@@ -147,6 +150,9 @@ int main(int argc, char** argv) {
   std::string journal_report_path;
   bool bench = false;
   bool serve = false;
+  bool paper_hl = false;
+  bool testnet_feed = false;
+  bool no_warmup = false;
   bool live_hl = false;
   bool hl_info_check = false;
   bool hl_ws_check = false;
@@ -185,6 +191,12 @@ int main(int argc, char** argv) {
       bind_addr = argv[++i];
     } else if (a == "--web-dir" && i + 1 < argc) {
       web_dir = argv[++i];
+    } else if (a == "--paper-hl") {
+      paper_hl = true;
+    } else if (a == "--testnet-feed") {
+      testnet_feed = true;
+    } else if (a == "--no-warmup") {
+      no_warmup = true;
     } else if (a == "--live-hl") {
       live_hl = true;
     } else if (a == "--hl-info-check") {
@@ -344,6 +356,17 @@ int main(int argc, char** argv) {
     return runner.run();
 #else
     std::cerr << "Control server support was not compiled in (QUICKTRADE_ENABLE_CONTROL=OFF).\n";
+    return 2;
+#endif
+  }
+
+  if (paper_hl) {
+#ifdef QUICKTRADE_HAS_HYPERLIQUID
+    return quicktrade::venue::HyperliquidRunner::run_paper(
+        cfg, !testnet_feed, asset, strategy_override, params_override, journal_path, max_polls,
+        !no_warmup);
+#else
+    std::cerr << "Hyperliquid support was not compiled in (requires libcurl + OpenSSL).\n";
     return 2;
 #endif
   }

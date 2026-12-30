@@ -38,6 +38,7 @@
 #include "quicktrade/venue/http_transport.h"
 #include "quicktrade/venue/hyperliquid_crypto.h"
 #include "quicktrade/venue/hyperliquid_executor.h"
+#include "quicktrade/venue/hyperliquid_paper_session.h"
 #include "quicktrade/venue/hyperliquid_session.h"
 #include "quicktrade/venue/ws_client.h"
 
@@ -303,6 +304,20 @@ class SimulatedHyperliquidVenue final : public HttpTransport, public WsTransport
               {"orderType", o.order_type},
               {"cloid", o.cloid},
           });
+        }
+        return {200, arr.dump(), ""};
+      }
+      if (type == "candleSnapshot") {
+        const auto& req = j["req"];
+        const std::string coin = req.value("coin", "BTC");
+        const std::int64_t end_ms = req.value("endTime", 1'798'196'400'000LL);
+        const double base_px = (coin == "ETH") ? 3000.0 : 60000.0;
+        nlohmann::json arr = nlohmann::json::array();
+        for (int i = 0; i < 25; ++i) {
+          const std::int64_t t_open = end_ms - static_cast<std::int64_t>(25 - i) * 60'000LL;
+          const std::int64_t t_close = t_open + 60'000LL;
+          const std::string px_s = std::to_string(base_px + static_cast<double>(i));
+          arr.push_back({{"t", t_open}, {"T", t_close}, {"o", px_s}, {"h", px_s}, {"l", px_s}, {"c", px_s}, {"v", "12.5"}});
         }
         return {200, arr.dump(), ""};
       }
@@ -1303,6 +1318,122 @@ TEST(HyperliquidSessionReplayTest, MultiPositionReconcileSweepsFlatCoinOrphanTri
   ASSERT_EQ(venue.open_orders.size(), 1u);
   EXPECT_EQ(venue.open_orders[0].coin, "ETH");
   EXPECT_EQ(venue.open_orders[0].oid, 5555u);
+}
+
+TEST(HyperliquidSessionReplayTest, PaperSessionStreamsPublicWsExecutesManualOrderBreakevenAndKill) {
+  ScopedTempDb db("paper_mainnet_e2e");
+  constexpr core::Nanos kBootNs = 1'798'196'400LL * 1'000'000'000LL;
+  AtomicFakeClock clock{kBootNs};
+  SimulatedHyperliquidVenue venue;
+  venue.mids["BTC"] = "60000.0";
+  venue.mids["ETH"] = "3000.0";
+
+  std::atomic<bool> stop_req{false};
+  std::atomic<bool> kill_req{false};
+  std::mutex q_mu;
+  std::vector<HyperliquidManualAction> pending_actions;
+  std::atomic<int> phase{0};
+  HyperliquidManualResult entry_res;
+
+  // Step 1: Initial live Mainnet WS tick -> triggers manual auto-sized BTC long ($60k, SL=$59k).
+  venue.ws_steps.push_back({
+      nullptr,
+      [&] { clock.advance(500'000'000LL); },
+      {WsPollResult::Status::Message,
+       R"({"channel":"allMids","data":{"mids":{"BTC":"60000.0","ETH":"3000.0"}}})", ""},
+  });
+  // Step 2: Rally to $61,500 (+1.5R) -> MUST promote stop to breakeven inside ExchangeSimulator!
+  venue.ws_steps.push_back({
+      [&] { return phase.load(std::memory_order_acquire) >= 1; },
+      [&] { clock.advance(500'000'000LL); },
+      {WsPollResult::Status::Message,
+       R"({"channel":"allMids","data":{"mids":{"BTC":"61500.0","ETH":"3050.0"}}})", ""},
+  });
+  // Step 3: WS disconnect -> BLIND -> reconnect -> tick recovers BLIND -> LIVE -> manual kill -> HALTED!
+  venue.ws_steps.push_back({
+      [&] { return phase.load(std::memory_order_acquire) >= 2; },
+      [&] { clock.advance(500'000'000LL); },
+      {WsPollResult::Status::Closed, "", "simulated drop"},
+  });
+  venue.ws_steps.push_back({
+      [&] { return phase.load(std::memory_order_acquire) >= 3 && venue.ws_connect_count >= 2; },
+      [&] { clock.advance(500'000'000LL); },
+      {WsPollResult::Status::Message,
+       R"({"channel":"allMids","data":{"mids":{"BTC":"61600.0"}}})", ""},
+  });
+
+  HyperliquidSessionCallbacks cbs;
+  cbs.drain_manual_actions = [&](std::vector<HyperliquidManualAction>& out) {
+    std::lock_guard<std::mutex> lk(q_mu);
+    for (auto& a : pending_actions) out.push_back(std::move(a));
+    pending_actions.clear();
+  };
+  cbs.on_telemetry = [&](const HyperliquidSessionSnapshot& s) {
+    const int p = phase.load(std::memory_order_acquire);
+    if (p == 0 && s.ticks >= 2) {
+      HyperliquidManualAction buy;
+      buy.type = HyperliquidManualAction::Type::SubmitIntent;
+      buy.intent.asset_base = "BTC";
+      buy.intent.kind = schemas::v1::IntentKindV1::OpenLong;
+      buy.intent.quantity_nano = 0;  // RiskEngine auto-sizing!
+      buy.intent.suggested_entry_price_micro = 60'000LL * core::kMicroPerUnit;
+      buy.intent.stop_loss_price_micro = 59'000LL * core::kMicroPerUnit;
+      buy.intent.take_profit_price_micro = 66'000LL * core::kMicroPerUnit;
+      buy.try_begin = []() { return true; };
+      buy.complete = [&](HyperliquidManualResult r) {
+        entry_res = std::move(r);
+        phase.store(1, std::memory_order_release);
+        venue.cv.notify_all();
+      };
+      std::lock_guard<std::mutex> lk(q_mu);
+      pending_actions.push_back(std::move(buy));
+    } else if (p == 1 && s.stops_amended >= 1) {
+      phase.store(2, std::memory_order_release);
+      venue.cv.notify_all();
+    } else if (p == 2 && s.app_state == app::AppState::Blind) {
+      phase.store(3, std::memory_order_release);
+      venue.cv.notify_all();
+    } else if (p == 3 && s.app_state == app::AppState::Live && s.ticks >= 5) {
+      phase.store(4, std::memory_order_release);
+      kill_req.store(true, std::memory_order_release);
+    }
+  };
+
+  HyperliquidPaperConfig pcfg;
+  pcfg.mainnet = true;  // Public Mainnet feed with ZERO private key!
+  pcfg.warmup_candles = true;
+  pcfg.warmup_bars = 25;
+  pcfg.ws_wait_slice_ms = 5;
+  pcfg.ws_poll_slice_ms = 5;
+  pcfg.ws_reconnect_min_ms = 5;
+  pcfg.ws_reconnect_max_ms = 20;
+  pcfg.assets = {"BTC", "ETH"};
+  pcfg.journal_path = db.path;
+
+  HyperliquidPaperSession session(make_test_runtime_cfg(), pcfg, venue, venue, clock, std::move(cbs));
+  session.set_strategy_factory([](std::string_view, std::string_view, std::string_view asset) {
+    return std::make_unique<OneShotLongStrategy>(
+        std::string(asset), 1'000LL * core::kMicroPerUnit, 0, 10'000'000LL,
+        [](core::Price) { return false; });
+  });
+
+  const auto summary = session.run(stop_req, kill_req, []() { return std::string("paper_kill_test"); });
+  ASSERT_TRUE(summary.ok) << summary.error;
+  EXPECT_EQ(summary.feed_url, "wss://api.hyperliquid.xyz/ws");
+  EXPECT_EQ(summary.warmup_candles_loaded, 50) << "25 candles x 2 assets";
+  EXPECT_TRUE(entry_res.ok) << entry_res.detail;
+  EXPECT_GT(entry_res.qty_nano, 0);
+  EXPECT_GE(summary.breakeven_moves, 1) << "+1.5R rally must promote stop to breakeven";
+  EXPECT_GE(summary.blind_transitions, 1);
+  EXPECT_GE(summary.blind_recoveries, 1);
+  EXPECT_TRUE(summary.kill_switch_armed);
+  EXPECT_EQ(summary.final_state, app::AppState::Halted);
+  EXPECT_EQ(summary.closes, 1) << "kill flattened the paper BTC position at profit";
+  EXPECT_EQ(summary.wins, 1);
+  EXPECT_TRUE(venue.exchange_actions.empty())
+      << "Paper Mainnet mode must NEVER post a single /exchange action!";
+  EXPECT_EQ(venue.clearinghouse_calls, 0)
+      << "Paper Mainnet mode must NEVER query private clearinghouseState!";
 }
 
 }  // namespace

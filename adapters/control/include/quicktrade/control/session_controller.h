@@ -24,14 +24,16 @@
 namespace quicktrade::control {
 
 struct StartSessionRequest {
-  std::string mode{"sim"};         // "sim" | "hyperliquid"
+  std::string mode{"sim"};         // "sim" | "paper" | "hyperliquid"
   std::string strategy{"adaptive"};
   std::string asset{"BTC"};        // single coin or comma-separated CSV (e.g. "BTC,ETH,SOL")
   std::vector<std::string> assets; // optional explicit asset array (takes precedence when non-empty)
   bool dry_run{true};              // default safe dry-run in hyperliquid mode
-  bool mainnet{false};             // blocked unless server launched with allow_mainnet
+  bool mainnet{false};             // live execution mainnet flag; blocked unless allow_mainnet
+  bool paper_mainnet{true};        // public read-only feed network for mode == "paper" (zero keys)
+  bool warmup_candles{true};       // pre-warm strategy PriceRing from 1m HL candles in paper mode
   int ticks{5000};                 // sim mode synthetic ticks per asset
-  std::uint64_t seed{7};           // sim mode RNG seed
+  std::uint64_t seed{7};           // sim/paper simulator RNG seed
   int ticks_per_step{25};          // sim streaming batch size (bars per asset per step)
   int step_delay_ms{35};           // sim streaming delay between batches (0 = full speed)
 };
@@ -107,6 +109,7 @@ class SessionController {
     std::map<std::string, core::Price> asset_prices_micro;
     bool dry_run{true};
     bool mainnet{false};
+    bool paper_mainnet{true};
     std::string app_state{"IDLE"};
     bool kill_switch_armed{false};
     std::string kill_reason;
@@ -180,6 +183,7 @@ class SessionController {
   std::vector<std::shared_ptr<PendingManualAction>> drain_manual_actions_();
   void run_sim_loop_(StartSessionRequest req, std::string params_path);
 #ifdef QUICKTRADE_HAS_HYPERLIQUID
+  void run_paper_loop_(StartSessionRequest req, std::string params_path);
   void run_hl_loop_(StartSessionRequest req, std::string params_path, std::string priv_hex);
 #endif
 

@@ -22,6 +22,7 @@
 #include "quicktrade/venue/http_transport.h"
 #include "quicktrade/venue/hyperliquid_crypto.h"
 #include "quicktrade/venue/hyperliquid_executor.h"
+#include "quicktrade/venue/hyperliquid_paper_session.h"
 #include "quicktrade/venue/hyperliquid_session.h"
 #include "quicktrade/venue/hyperliquid_ws_feed.h"
 #include "quicktrade/venue/ws_client.h"
@@ -242,6 +243,71 @@ int HyperliquidRunner::run_fetch_candles(bool mainnet,
   }
   std::cout << "wrote " << rows.size() << " ticks -> " << out_csv << "\n";
   return 0;
+}
+
+int HyperliquidRunner::run_paper(const config::RuntimeConfig& cfg,
+                                 bool mainnet,
+                                 std::string_view assets_csv,
+                                 std::string_view strategy_name,
+                                 std::string_view params_path,
+                                 std::string_view journal_path,
+                                 int max_ticks,
+                                 bool warmup_candles) {
+  std::vector<std::string> coins = parse_asset_list(assets_csv);
+  if (coins.empty()) coins.push_back("BTC");
+  std::string coins_csv;
+  for (std::size_t i = 0; i < coins.size(); ++i) {
+    if (i > 0) coins_csv.push_back(',');
+    coins_csv.append(coins[i]);
+  }
+
+  g_stop_requested.store(false, std::memory_order_release);
+  std::signal(SIGINT, handle_signal);
+  std::signal(SIGTERM, handle_signal);
+
+  CurlHttpTransport http;
+  TlsWsTransport ws;
+  core::SystemClock clock;
+
+  HyperliquidPaperConfig pcfg;
+  pcfg.mainnet = mainnet;
+  pcfg.warmup_candles = warmup_candles;
+  pcfg.max_ticks = max_ticks;
+  pcfg.assets = std::move(coins);
+  pcfg.strategy_name = std::string(strategy_name);
+  pcfg.params_path = std::string(params_path);
+  pcfg.journal_path = journal_path.empty() ? std::string(":memory:") : std::string(journal_path);
+
+  std::cout << "--- hyperliquid live paper session (zero keys / zero real funds) ---\n"
+            << "feed:    " << (mainnet ? "MAINNET public WS" : "TESTNET public WS") << "\n"
+            << "assets:  " << coins_csv << "\n";
+
+  HyperliquidSessionCallbacks cbs;
+  cbs.on_event = [](std::string_view level, std::string_view msg) {
+    std::cout << "  [" << level << "] " << msg << "\n" << std::flush;
+  };
+
+  HyperliquidPaperSession session(cfg, std::move(pcfg), http, ws, clock, std::move(cbs));
+  const std::atomic<bool> no_kill{false};
+  const auto sum = session.run(g_stop_requested, no_kill);
+
+  if (!sum.ok) {
+    std::cerr << "ERROR: " << sum.error << "\n";
+    return 1;
+  }
+
+  std::cout << "--- hyperliquid paper session ended ---\n"
+            << "strategy: " << sum.display_strategy_name
+            << " | ticks: " << sum.ticks_processed
+            << " | warmup: " << sum.warmup_candles_loaded
+            << " | orders: " << sum.orders_sent
+            << " | fills: " << sum.fills
+            << " | W/L: " << sum.wins << "/" << sum.losses
+            << " | BE: " << sum.breakeven_moves
+            << " | state: " << app::to_string(sum.final_state)
+            << " | equity: $" << core::format_money_micro(sum.final_equity_micro)
+            << " | max_dd: $" << core::format_money_micro(sum.max_drawdown_micro) << "\n";
+  return sum.kill_switch_armed ? 1 : 0;
 }
 
 int HyperliquidRunner::run() {

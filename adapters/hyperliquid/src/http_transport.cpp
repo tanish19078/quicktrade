@@ -81,7 +81,7 @@ HttpResponse CurlHttpTransport::post_json(std::string_view url,
   curl_easy_setopt(h, CURLOPT_WRITEDATA, &resp.body);
   curl_easy_setopt(h, CURLOPT_ERRORBUFFER, errbuf);
   curl_easy_setopt(h, CURLOPT_TIMEOUT_MS, clamped_timeout);
-  curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, std::min(clamped_timeout, 3000L));
+  curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, std::min(clamped_timeout, 5000L));
 
   const CURLcode rc = curl_easy_perform(h);
   if (rc != CURLE_OK) {

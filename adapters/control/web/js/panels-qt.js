@@ -34,7 +34,7 @@ function downloadBlob(filename, content, mime) {
 function csvCell(v) {
   if (typeof v === 'number') return Number.isFinite(v) ? String(v) : '';
   let s = v === null || v === undefined ? '' : String(v);
-  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  if (/^[\t\r\n]|^\s*[=+\-@]/.test(s)) s = `'${s}`;
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
@@ -248,9 +248,15 @@ function mountRiskPanel(container, panel, ctx) {
 // 2. STRAT <GO> — Session Launcher & Strategy Switcher
 // ---------------------------------------------------------------------------
 function mountStratPanel(container, panel) {
+  const validModes = new Set(['paper', 'sim', 'hyperliquid']);
+  const initMode = validModes.has(panel.params?.mode) ? panel.params.mode : 'paper';
+  const rawStrat = panel.params?.strategy;
+  const initStrat = (rawStrat && rawStrat !== 'all' && Object.hasOwn(STRAT_META, rawStrat))
+    ? rawStrat
+    : 'adaptive';
   let form = {
-    mode: panel.params?.mode || 'paper',
-    strategy: panel.params?.strategy || 'adaptive',
+    mode: initMode,
+    strategy: initStrat,
     assets: panel.params?.assets || 'BTC,ETH,SOL',
     ticks: 4000,
     seed: 7,
@@ -261,11 +267,13 @@ function mountStratPanel(container, panel) {
     mainnet: false,
   };
   let feedback = '';
+  let starting = false;
   let hlCheckResult = null;
   let disposed = false;
 
   function render() {
     if (disposed) return;
+    if (container.querySelector('#st-assets')) syncInputs();
     const cfg = qtApi.config;
     const s = qtApi.status;
     const strategies = cfg?.strategies?.length
@@ -278,9 +286,11 @@ function mountStratPanel(container, panel) {
     const lim = cfg?.limits || {};
     const rules = cfg?.rules || {};
 
-    const startLabel = form.mode === 'paper'
-      ? `START PAPER (${form.paper_mainnet ? 'MAINNET' : 'TESTNET'} FEED)`
-      : `START ${form.mode.toUpperCase()} SESSION`;
+    const startLabel = starting
+      ? 'STARTING...'
+      : (form.mode === 'paper'
+          ? `START PAPER (${form.paper_mainnet ? 'MAINNET' : 'TESTNET'} FEED)`
+          : `START ${form.mode.toUpperCase()} SESSION`);
 
     container.innerHTML = `
       <div class="sec-hdr">
@@ -351,7 +361,7 @@ function mountStratPanel(container, panel) {
       </div>
 
       <div class="btn-row" style="margin-bottom:6px">
-        <button class="kbtn kbtn-green" data-act="start" ${s?.running ? 'disabled' : ''}>${esc(startLabel)}</button>
+        <button class="kbtn kbtn-green" data-act="start" ${starting || s?.running ? 'disabled' : ''}>${esc(startLabel)}</button>
         <button class="kbtn kbtn-red" data-act="stop" ${s?.running ? '' : 'disabled'}>STOP SESSION</button>
         <span id="st-feedback" class="mono ${feedback.startsWith('ERR') ? 'dn' : 'up'}">${esc(feedback)}</span>
       </div>
@@ -424,24 +434,31 @@ function mountStratPanel(container, panel) {
     if (!act) return;
     syncInputs();
     if (act === 'start') {
+      if (starting) return;
+      starting = true;
       feedback = 'Starting...';
       render();
-      const payload = {
-        mode: form.mode,
-        strategy: form.strategy,
-        asset: form.assets,
-        ticks: form.ticks,
-        seed: form.seed,
-        step_delay_ms: form.step_delay_ms,
-        ticks_per_step: 25,
-        dry_run: form.mode === 'paper' ? true : form.dry_run,
-        mainnet: form.mode === 'hyperliquid' ? form.mainnet : false,
-        paper_mainnet: form.paper_mainnet,
-        warmup_candles: form.warmup_candles,
-      };
-      const res = await qtApi.startSession(payload);
-      feedback = res.ok ? `Started ${form.mode} (${form.strategy} on ${form.assets})` : `ERR: ${res.error}`;
-      render();
+      try {
+        const payload = {
+          mode: form.mode,
+          strategy: form.strategy,
+          asset: form.assets,
+          ticks: form.ticks,
+          seed: form.seed,
+          step_delay_ms: form.step_delay_ms,
+          ticks_per_step: 25,
+          dry_run: form.mode === 'paper' ? true : form.dry_run,
+          mainnet: form.mode === 'hyperliquid' ? form.mainnet : false,
+          paper_mainnet: form.paper_mainnet,
+          warmup_candles: form.warmup_candles,
+        };
+        const res = await qtApi.startSession(payload);
+        if (disposed) return;
+        feedback = res.ok ? `Started ${form.mode} (${form.strategy} on ${form.assets})` : `ERR: ${res.error}`;
+      } finally {
+        starting = false;
+        if (!disposed) render();
+      }
     } else if (act === 'stop') {
       await qtApi.stopSession();
       feedback = 'Session stopped';
@@ -456,14 +473,23 @@ function mountStratPanel(container, panel) {
     }
   };
 
+  const onChange = (e) => {
+    if (e.target.id === 'st-paper-main' || e.target.id === 'st-warmup' ||
+        e.target.id === 'st-dryrun' || e.target.id === 'st-mainnet') {
+      syncInputs();
+      render();
+    }
+  };
+
   container.addEventListener('click', onClick);
+  container.addEventListener('change', onChange);
   render();
   const off1 = qtApi.on('config', render);
   const off2 = qtApi.on('status', () => {
     const startBtn = container.querySelector('[data-act="start"]');
     const stopBtn = container.querySelector('[data-act="stop"]');
     if (startBtn && stopBtn) {
-      startBtn.disabled = Boolean(qtApi.status?.running);
+      startBtn.disabled = starting || Boolean(qtApi.status?.running);
       stopBtn.disabled = !qtApi.status?.running;
     }
   });
@@ -473,6 +499,7 @@ function mountStratPanel(container, panel) {
       off1();
       off2();
       container.removeEventListener('click', onClick);
+      container.removeEventListener('change', onChange);
     },
   };
 }
@@ -794,7 +821,8 @@ function mountWalPanel(container) {
     );
     const lines = ['id,ts_utc,kind,payload'];
     for (const e of evs) {
-      const iso = e.ts_s ? new Date(e.ts_s * 1000).toISOString() : '';
+      const d = new Date(Number(e.ts_s) * 1000);
+      const iso = e.ts_s && Number.isFinite(d.getTime()) ? d.toISOString() : '';
       lines.push([num(e.id), iso, e.kind || '', e.payload || ''].map(csvCell).join(','));
     }
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
@@ -1477,7 +1505,9 @@ function mountTradePanel(container, panel) {
         const sl = Number(stopIn.value) || 0;
         const gap = Math.abs(en - sl);
         const p = en >= 100 ? 2 : en >= 1 ? 4 : 6;
-        tpIn.value = Number((side === 'long' ? en + gap * rMult : Math.max(0.0001, en - gap * rMult)).toFixed(p));
+        const rawTp = side === 'long' ? en + gap * rMult : en - gap * rMult;
+        const roundedTp = Number(Math.max(1e-6, rawTp).toFixed(p));
+        tpIn.value = (side === 'short' && (rawTp <= 0 || roundedTp >= en)) ? '' : roundedTp;
       }
       schedulePreview();
       return;
@@ -1509,21 +1539,32 @@ function mountTradePanel(container, panel) {
 
   const offBookPx = state.on('book:price', ({ coin, px }) => {
     if (disposed || coin !== panel.sec || !(px > 0)) return;
+    if (qtApi.status?.running && qtApi.status?.mode === 'sim') {
+      resEl.textContent = 'Ignored Mainnet BOOK price while offline SIM is active';
+      resEl.className = 'mono amber';
+      return;
+    }
     const p = px >= 100 ? 2 : px >= 1 ? 4 : 6;
+    const step = 10 ** -p;
+    const roundedEntry = Number(px.toFixed(p));
     const prevEntry = Number(entryIn.value) || px;
     const prevStop = Number(stopIn.value) || 0;
     const prevDistPct = (prevEntry > 0 && prevStop > 0)
       ? Math.min(0.15, Math.max(0.002, Math.abs(prevEntry - prevStop) / prevEntry))
       : 0.015;
-    entryIn.value = Number(px.toFixed(p));
-    const newStop = px * (side === 'long' ? 1 - prevDistPct : 1 + prevDistPct);
-    stopIn.value = Number(newStop.toFixed(p));
+    entryIn.value = roundedEntry;
+    let roundedStop = Number((px * (side === 'long' ? 1 - prevDistPct : 1 + prevDistPct)).toFixed(p));
+    if (side === 'long' && roundedStop >= roundedEntry) roundedStop = Number(Math.max(1e-6, roundedEntry - step).toFixed(p));
+    if (side === 'short' && roundedStop <= roundedEntry) roundedStop = Number((roundedEntry + step).toFixed(p));
+    stopIn.value = roundedStop;
     if (tpIn.value.trim().length) {
       const prevTp = Number(tpIn.value) || 0;
       const oldGap = Math.abs(prevEntry - prevStop);
       const rMult = (oldGap > 0 && prevTp > 0) ? Math.min(10, Math.max(1, Math.abs(prevTp - prevEntry) / oldGap)) : 3;
-      const newGap = Math.abs(px - newStop);
-      tpIn.value = Number((side === 'long' ? px + newGap * rMult : Math.max(0.0001, px - newGap * rMult)).toFixed(p));
+      const newGap = Math.abs(roundedEntry - roundedStop);
+      const rawTp = side === 'long' ? roundedEntry + newGap * rMult : roundedEntry - newGap * rMult;
+      const roundedTp = Number(Math.max(1e-6, rawTp).toFixed(p));
+      tpIn.value = (side === 'short' && (rawTp <= 0 || roundedTp >= roundedEntry)) ? '' : roundedTp;
     }
     resEl.textContent = `Loaded ${fmtPrice(px)} from BOOK`;
     resEl.className = 'mono cyan';
@@ -1547,6 +1588,9 @@ function mountTradePanel(container, panel) {
 function mountMchkPanel(container, panel) {
   let checks = [];
   let running = false;
+  let startingPaper = false;
+  let paperMsg = '';
+  let paperMsgCls = 'mono';
   let disposed = false;
 
   async function runDiagnostics() {
@@ -1634,7 +1678,7 @@ function mountMchkPanel(container, panel) {
     container.innerHTML = `
       <div class="ctrl-bar" style="border:1px solid var(--border);margin-bottom:6px">
         <button id="mchk-rerun" class="kbtn kbtn-amber" ${running ? 'disabled' : ''}>${running ? 'RUNNING DIAGNOSTICS...' : 'RE-RUN MAINNET PREFLIGHT'}</button>
-        <button id="mchk-paper" class="kbtn kbtn-green" ${qtApi.status?.running ? 'disabled' : ''}>START PAPER MAINNET (BTC,ETH,SOL)</button>
+        <button id="mchk-paper" class="kbtn kbtn-green" ${startingPaper || qtApi.status?.running ? 'disabled' : ''}>${startingPaper ? 'STARTING PAPER...' : 'START PAPER MAINNET (BTC,ETH,SOL)'}</button>
         <button id="mchk-bt" class="kbtn kbtn-fn">RUN 72H REAL MAINNET BACKTEST</button>
         <button id="mchk-strat" class="tbtn">SESSION LAUNCHER</button>
         <span class="bar-spacer"></span>
@@ -1642,7 +1686,7 @@ function mountMchkPanel(container, panel) {
           ${checks.length ? `${passN}/${checks.length} GREEN` : 'CHECKING...'}
         </span>
       </div>
-      <div id="mchk-paper-msg" class="mono" style="margin-bottom:4px"></div>
+      ${paperMsg ? `<div id="mchk-paper-msg" class="${esc(paperMsgCls)}" style="margin-bottom:4px">${esc(paperMsg)}</div>` : ''}
       <table class="dt">
         <thead><tr><th>GATE</th><th>STATUS</th><th>DIAGNOSTIC DETAIL</th></tr></thead>
         <tbody>
@@ -1666,21 +1710,27 @@ function mountMchkPanel(container, panel) {
 
     container.querySelector('#mchk-rerun')?.addEventListener('click', runDiagnostics);
     container.querySelector('#mchk-paper')?.addEventListener('click', async () => {
-      const msgEl = container.querySelector('#mchk-paper-msg');
-      if (msgEl) { msgEl.textContent = 'Starting Paper Mainnet (BTC,ETH,SOL)...'; msgEl.className = 'mono amber'; }
-      const res = await qtApi.startSession({
-        mode: 'paper',
-        strategy: 'adaptive',
-        asset: 'BTC,ETH,SOL',
-        paper_mainnet: true,
-        warmup_candles: true,
-        dry_run: true,
-        mainnet: false,
-      });
-      if (disposed) return;
-      if (msgEl) {
-        msgEl.textContent = res.ok ? 'Paper Mainnet LIVE on BTC,ETH,SOL (zero keys, zero real funds)' : `ERR: ${res.error}`;
-        msgEl.className = `mono ${res.ok ? 'up bold' : 'dn bold'}`;
+      if (startingPaper) return;
+      startingPaper = true;
+      paperMsg = 'Starting Paper Mainnet (BTC,ETH,SOL)...';
+      paperMsgCls = 'mono amber';
+      render();
+      try {
+        const res = await qtApi.startSession({
+          mode: 'paper',
+          strategy: 'adaptive',
+          asset: 'BTC,ETH,SOL',
+          paper_mainnet: true,
+          warmup_candles: true,
+          dry_run: true,
+          mainnet: false,
+        });
+        if (disposed) return;
+        paperMsg = res.ok ? 'Paper Mainnet LIVE on BTC,ETH,SOL (zero keys, zero real funds)' : `ERR: ${res.error}`;
+        paperMsgCls = `mono ${res.ok ? 'up bold' : 'dn bold'}`;
+      } finally {
+        startingPaper = false;
+        if (!disposed) render();
       }
     });
     container.querySelector('#mchk-bt')?.addEventListener('click', () => {
@@ -1693,7 +1743,7 @@ function mountMchkPanel(container, panel) {
 
   const offStatus = qtApi.on('status', () => {
     const btn = container.querySelector('#mchk-paper');
-    if (btn) btn.disabled = Boolean(qtApi.status?.running);
+    if (btn) btn.disabled = startingPaper || Boolean(qtApi.status?.running);
   });
   runDiagnostics();
   return { dispose() { disposed = true; offStatus(); } };

@@ -800,7 +800,9 @@ void SessionController::run_sim_loop_(StartSessionRequest req, std::string param
         });
       } else {
         auto intent = std::move(act->intent);
-        if (strategies.find(intent.asset_base) == strategies.end()) {
+        const auto mkit = latest_prices.find(intent.asset_base);
+        if (strategies.find(intent.asset_base) == strategies.end() || mkit == latest_prices.end() ||
+            mkit->second <= 0) {
           const std::string msg = "asset '" + intent.asset_base +
                                   "' is not in active sim universe (" + join_csv(coins) + ")";
           push_event_("warn", "Manual order rejected: " + msg);
@@ -813,6 +815,56 @@ void SessionController::run_sim_loop_(StartSessionRequest req, std::string param
           });
           continue;
         }
+        const core::Price live_mark = mkit->second;
+        const bool is_long = (intent.kind == schemas::v1::IntentKindV1::OpenLong);
+        const core::Price stop_px = intent.stop_loss_price_micro.value_or(0);
+        const std::int64_t slip_bps = std::max(0, cfg_.limits.slippage_buffer_bps);
+        const core::Price ioc_limit = is_long
+            ? static_cast<core::Price>(
+                  (static_cast<__int128>(intent.suggested_entry_price_micro) *
+                   (10000 + slip_bps)) /
+                  10000)
+            : static_cast<core::Price>(
+                  (static_cast<__int128>(intent.suggested_entry_price_micro) *
+                   std::max<std::int64_t>(1, 10000 - slip_bps)) /
+                  10000);
+        if (!(stop_px > 0 && (is_long ? (stop_px < live_mark) : (stop_px > live_mark)))) {
+          const std::string msg = "stop $" + core::format_price_micro(stop_px) +
+                                  " must lie on loss side of sim mark $" +
+                                  core::format_price_micro(live_mark);
+          push_event_("warn", "Manual order rejected: " + msg);
+          act->finish({{"ok", false},
+                       {"outcome", "reject"},
+                       {"reason", "invalid_stop_geometry"},
+                       {"detail", msg},
+                       {"asset", intent.asset_base}});
+          continue;
+        }
+        if (intent.take_profit_price_micro.has_value() &&
+            !(is_long ? (*intent.take_profit_price_micro > live_mark)
+                      : (*intent.take_profit_price_micro < live_mark))) {
+          const std::string msg =
+              "take-profit already crossed sim mark $" + core::format_price_micro(live_mark);
+          push_event_("warn", "Manual order rejected: " + msg);
+          act->finish({{"ok", false},
+                       {"outcome", "reject"},
+                       {"reason", "invalid_intent"},
+                       {"detail", msg},
+                       {"asset", intent.asset_base}});
+          continue;
+        }
+        if (!(is_long ? (live_mark <= ioc_limit) : (live_mark >= ioc_limit))) {
+          const std::string msg = "sim mark $" + core::format_price_micro(live_mark) +
+                                  " outside IOC limit $" + core::format_price_micro(ioc_limit);
+          push_event_("warn", "Manual order unfilled IOC: " + msg);
+          act->finish({{"ok", false},
+                       {"outcome", "reject"},
+                       {"reason", "unfilled_ioc"},
+                       {"detail", msg},
+                       {"asset", intent.asset_base}});
+          continue;
+        }
+        intent.suggested_entry_price_micro = live_mark;
         if (intent.intent_uuid.empty()) intent.intent_uuid = ulid.next();
         intent.emitted_at_ns = clock.now_ns();
         const auto decision = engine.evaluate(intent);
@@ -2171,9 +2223,13 @@ HttpReply SessionController::handle_request(const HttpRequest& req,
         sreq.mode = j.value("mode", sreq.mode);
         sreq.strategy = j.value("strategy", sreq.strategy);
         sreq.asset = j.value("asset", sreq.asset);
-        if (j.contains("assets") && j["assets"].is_array()) {
-          for (const auto& item : j["assets"]) {
-            if (item.is_string()) sreq.assets.push_back(item.get<std::string>());
+        if (j.contains("assets")) {
+          if (j["assets"].is_string()) {
+            sreq.asset = j["assets"].get<std::string>();
+          } else if (j["assets"].is_array()) {
+            for (const auto& item : j["assets"]) {
+              if (item.is_string()) sreq.assets.push_back(item.get<std::string>());
+            }
           }
         }
         sreq.dry_run = j.value("dry_run", sreq.dry_run);

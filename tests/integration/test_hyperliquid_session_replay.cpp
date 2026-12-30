@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -1149,6 +1150,9 @@ TEST(HyperliquidSessionReplayTest, ManualOrderSingleCloseSweepsRestingTriggerOrd
   std::mutex q_mu;
   std::vector<HyperliquidManualAction> pending_actions;
   std::atomic<int> phase{0};
+  std::atomic<bool> buy_enqueued{false};
+  HyperliquidManualResult ioc_reject_res;
+  HyperliquidManualResult bad_stop_res;
   HyperliquidManualResult entry_res;
   HyperliquidManualResult close_res;
   std::atomic<bool> cancelled_cb_invoked{false};
@@ -1333,6 +1337,9 @@ TEST(HyperliquidSessionReplayTest, PaperSessionStreamsPublicWsExecutesManualOrde
   std::mutex q_mu;
   std::vector<HyperliquidManualAction> pending_actions;
   std::atomic<int> phase{0};
+  std::atomic<bool> buy_enqueued{false};
+  HyperliquidManualResult ioc_reject_res;
+  HyperliquidManualResult bad_stop_res;
   HyperliquidManualResult entry_res;
 
   // Step 1: Initial live Mainnet WS tick -> triggers manual auto-sized BTC long ($60k, SL=$59k).
@@ -1370,7 +1377,30 @@ TEST(HyperliquidSessionReplayTest, PaperSessionStreamsPublicWsExecutesManualOrde
   };
   cbs.on_telemetry = [&](const HyperliquidSessionSnapshot& s) {
     const int p = phase.load(std::memory_order_acquire);
-    if (p == 0 && s.ticks >= 2) {
+    if (p == 0 && s.ticks >= 2 && !buy_enqueued.exchange(true, std::memory_order_acq_rel)) {
+      // 1a. Unmarketable IOC bid ($55k vs $60k mark) must be rejected without filling!
+      HyperliquidManualAction bad_ioc;
+      bad_ioc.type = HyperliquidManualAction::Type::SubmitIntent;
+      bad_ioc.intent.asset_base = "BTC";
+      bad_ioc.intent.kind = schemas::v1::IntentKindV1::OpenLong;
+      bad_ioc.intent.quantity_nano = 0;
+      bad_ioc.intent.suggested_entry_price_micro = 55'000LL * core::kMicroPerUnit;
+      bad_ioc.intent.stop_loss_price_micro = 54'000LL * core::kMicroPerUnit;
+      bad_ioc.try_begin = []() { return true; };
+      bad_ioc.complete = [&](HyperliquidManualResult r) { ioc_reject_res = std::move(r); };
+
+      // 1b. Wrong-side stop relative to live mark ($60.5k stop vs $60k mark) must be rejected!
+      HyperliquidManualAction bad_sl;
+      bad_sl.type = HyperliquidManualAction::Type::SubmitIntent;
+      bad_sl.intent.asset_base = "BTC";
+      bad_sl.intent.kind = schemas::v1::IntentKindV1::OpenLong;
+      bad_sl.intent.quantity_nano = 0;
+      bad_sl.intent.suggested_entry_price_micro = 61'000LL * core::kMicroPerUnit;
+      bad_sl.intent.stop_loss_price_micro = 60'500LL * core::kMicroPerUnit;
+      bad_sl.try_begin = []() { return true; };
+      bad_sl.complete = [&](HyperliquidManualResult r) { bad_stop_res = std::move(r); };
+
+      // 1c. Valid marketable auto-sized BTC long ($60k, SL=$59k, TP=$66k).
       HyperliquidManualAction buy;
       buy.type = HyperliquidManualAction::Type::SubmitIntent;
       buy.intent.asset_base = "BTC";
@@ -1386,6 +1416,8 @@ TEST(HyperliquidSessionReplayTest, PaperSessionStreamsPublicWsExecutesManualOrde
         venue.cv.notify_all();
       };
       std::lock_guard<std::mutex> lk(q_mu);
+      pending_actions.push_back(std::move(bad_ioc));
+      pending_actions.push_back(std::move(bad_sl));
       pending_actions.push_back(std::move(buy));
     } else if (p == 1 && s.stops_amended >= 1) {
       phase.store(2, std::memory_order_release);
@@ -1421,6 +1453,10 @@ TEST(HyperliquidSessionReplayTest, PaperSessionStreamsPublicWsExecutesManualOrde
   ASSERT_TRUE(summary.ok) << summary.error;
   EXPECT_EQ(summary.feed_url, "wss://api.hyperliquid.xyz/ws");
   EXPECT_EQ(summary.warmup_candles_loaded, 50) << "25 candles x 2 assets";
+  EXPECT_FALSE(ioc_reject_res.ok);
+  EXPECT_EQ(ioc_reject_res.reason, "unfilled_ioc");
+  EXPECT_FALSE(bad_stop_res.ok);
+  EXPECT_EQ(bad_stop_res.reason, "invalid_stop_geometry");
   EXPECT_TRUE(entry_res.ok) << entry_res.detail;
   EXPECT_GT(entry_res.qty_nano, 0);
   EXPECT_GE(summary.breakeven_moves, 1) << "+1.5R rally must promote stop to breakeven";
@@ -1434,6 +1470,14 @@ TEST(HyperliquidSessionReplayTest, PaperSessionStreamsPublicWsExecutesManualOrde
       << "Paper Mainnet mode must NEVER post a single /exchange action!";
   EXPECT_EQ(venue.clearinghouse_calls, 0)
       << "Paper Mainnet mode must NEVER query private clearinghouseState!";
+
+  // Verify SQLite WAL persisted daily_reset, trade_outcome, and kill_switch_trip!
+  persist::Journal verify_j(db.path, /*read_only=*/true);
+  const auto rec = verify_j.reconstruct_state(clock.now_ns());
+  EXPECT_TRUE(rec.last_daily_reset.has_value());
+  EXPECT_EQ(rec.total_trades, 1);
+  EXPECT_EQ(rec.wins, 1);
+  EXPECT_EQ(rec.kill_switch_trips, 1);
 }
 
 }  // namespace

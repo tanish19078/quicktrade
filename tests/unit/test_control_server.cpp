@@ -601,10 +601,24 @@ TEST(ControlApiTest, PreTradeRiskPreviewAndRiskGatedManualOrderLifecycle) {
   }
   ASSERT_GT(live_px, 1000.0);
 
+  // Unmarketable Sim IOC order (entry 20% below live mark) must be rejected without filling.
+  const nlohmann::json bad_ioc_req = {
+      {"asset", "BTC"},
+      {"side", "long"},
+      {"entry_usd", live_px * 0.80},
+      {"stop_usd", live_px * 0.78},
+      {"qty", 0},
+  };
+  const auto bad_ioc_rep =
+      ctrl.handle_request({"POST", "/api/order", "", bad_ioc_req.dump()}, kDashboardHtml);
+  EXPECT_EQ(bad_ioc_rep.status, 422);
+  EXPECT_EQ(nlohmann::json::parse(bad_ioc_rep.body)["reason"].get<std::string>(), "unfilled_ioc");
+
+  // Marketable Sim IOC LONG (2% limit cushion prevents slow-runner drift flakes; re-anchored to live_mark).
   const nlohmann::json ord_req = {
       {"asset", "BTC"},
       {"side", "long"},
-      {"entry_usd", live_px},
+      {"entry_usd", live_px * 1.02},
       {"stop_usd", live_px * 0.96},
       {"tp_usd", live_px * 1.08},
       {"qty", 0},

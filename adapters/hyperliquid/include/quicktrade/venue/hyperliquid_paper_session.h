@@ -22,7 +22,7 @@ namespace quicktrade::venue {
 struct HyperliquidPaperConfig {
   bool mainnet{true};         // public read-only Hyperliquid Mainnet feed by default (zero keys!)
   bool warmup_candles{true};  // pre-warm strategy PriceRing from recent real 1m candles (no trading)
-  int warmup_bars{220};
+  int warmup_bars{260};       // >= 250 so range_mr & adaptive Bollinger windows warm immediately
   int max_ticks{0};           // 0 = run until stop_req or kill-switch trip
   int ws_wait_slice_ms{100};
   int ws_poll_slice_ms{100};

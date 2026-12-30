@@ -68,7 +68,14 @@ HyperliquidPaperSummary HyperliquidPaperSession::run(
     if (callbacks_.on_event) callbacks_.on_event(level, msg);
   };
 
-  std::vector<std::string> coins = paper_cfg_.assets;
+  std::vector<std::string> coins;
+  coins.reserve(paper_cfg_.assets.size());
+  for (const auto& raw : paper_cfg_.assets) {
+    if (raw.empty()) continue;
+    if (std::find(coins.begin(), coins.end(), raw) == coins.end()) {
+      coins.push_back(raw);
+    }
+  }
   if (coins.empty()) coins.push_back("BTC");
   const std::string coins_csv = join_csv_coins(coins);
 
@@ -79,10 +86,15 @@ HyperliquidPaperSummary HyperliquidPaperSession::run(
       !paper_cfg_.strategy_name.empty()
           ? paper_cfg_.strategy_name
           : (default_entry != runtime_cfg_.strategies.end() ? default_entry->name : "adaptive");
-  const std::string params_path =
-      !paper_cfg_.params_path.empty()
-          ? paper_cfg_.params_path
-          : (default_entry != runtime_cfg_.strategies.end() ? default_entry->params_path : "");
+  std::string params_path = paper_cfg_.params_path;
+  if (params_path.empty()) {
+    for (const auto& s : runtime_cfg_.strategies) {
+      if (s.name == strat_name || (strat_name == "donchian" && s.name == "donchian_breakout")) {
+        params_path = s.params_path;
+        break;
+      }
+    }
+  }
 
   std::unordered_map<std::string, std::unique_ptr<strategy::Strategy>> strategies;
   for (const auto& coin : coins) {
@@ -193,8 +205,13 @@ HyperliquidPaperSummary HyperliquidPaperSession::run(
   exec::OrderManager order_manager(simulator, journal, sm, clock_, secret);
 
   summary.initial_equity_micro = account.equity();
+  {
+    const auto as = account.snapshot();
+    journal.write_snapshot({boot_ns, as.balance, as.unrealized_pnl, as.isolated_margin, as.equity,
+                            as.high_water_mark, "daily_reset"});
+  }
 
-  // Seed simulator marks with boot mids so immediate manual orders have real live marks.
+  // Seed simulator marks with boot mids.
   for (const auto& [coin, px] : latest_prices) {
     schemas::v1::TickV1 seed_tick;
     seed_tick.at_ns = boot_ns;
@@ -212,17 +229,34 @@ HyperliquidPaperSummary HyperliquidPaperSession::run(
     const std::int64_t start_ms =
         end_ms - static_cast<std::int64_t>(std::clamp(paper_cfg_.warmup_bars, 20, 500)) * 60'000LL;
     for (const auto& coin : coins) {
-      if (stop_req.load(std::memory_order_acquire)) break;
+      if (stop_req.load(std::memory_order_acquire) || kill_req.load(std::memory_order_acquire)) {
+        break;
+      }
       auto cres = HyperliquidExecutor::fetch_candles(http_, coin, "1m", start_ms, end_ms,
                                                      paper_cfg_.mainnet, /*timeout_ms=*/5000);
       if (cres.has_value() && !cres->empty()) {
         auto& st = snap.asset(coin);
+        core::Price newest_px = 0;
+        core::Nanos newest_ns = 0;
         for (const auto& c : *cres) {
           if (c.close_micro <= 0 || c.close_ms <= 0) continue;
-          st.push(c.close_micro, c.close_ms * 1'000'000LL);
+          const core::Nanos c_ns = c.close_ms * 1'000'000LL;
+          st.push(c.close_micro, c_ns);
           st.bid = c.close_micro;
           st.ask = c.close_micro;
+          newest_px = c.close_micro;
+          newest_ns = c_ns;
           ++summary.warmup_candles_loaded;
+        }
+        if (newest_px > 0) {
+          latest_prices[coin] = newest_px;
+          schemas::v1::TickV1 warm_tick;
+          warm_tick.at_ns = std::max(boot_ns, newest_ns);
+          warm_tick.base = coin;
+          warm_tick.mark_micro = newest_px;
+          warm_tick.bid_micro = newest_px;
+          warm_tick.ask_micro = newest_px;
+          (void)simulator.tick(warm_tick);
         }
       } else if (!cres.has_value()) {
         QUICKTRADE_LOG_WARN("paper warmup candle fetch skipped for {}: {}", coin,
@@ -237,8 +271,8 @@ HyperliquidPaperSummary HyperliquidPaperSession::run(
     }
   }
 
-  sm.transition(app::AppState::Live);
-
+  // Stay in RECONCILING until WebSocket connects and delivers the first live tick so no manual
+  // or strategy entries can execute at stale pre-WS prices.
   core::Price last_primary_px = latest_prices[coins.front()];
   std::uint64_t ticks_processed = 0;
   int orders_sent = 0;
@@ -265,6 +299,14 @@ HyperliquidPaperSummary HyperliquidPaperSession::run(
               }
               if (e.quantity_nano == 0 && e.realized_pnl_micro != 0) {
                 engine.record_trade_outcome(e.realized_pnl_micro > 0, e.at_ns);
+                journal.record_trade_outcome({
+                    .asset_base = e.asset_base,
+                    .side = e.position_side,
+                    .realized_pnl_micro = e.realized_pnl_micro,
+                    .fee_micro = 0,
+                    .exit_reason = "paper_close",
+                    .at_ns = e.at_ns,
+                });
               }
             }
           },
@@ -323,10 +365,13 @@ HyperliquidPaperSummary HyperliquidPaperSession::run(
   };
 
   auto trigger_manual_kill = [&]() -> bool {
+    if (halted) return true;
     if (!kill_req.load(std::memory_order_acquire)) return false;
     std::string reason = kill_reason_fn ? kill_reason_fn() : std::string{};
     if (reason.empty()) reason = "manual_halt";
     kill.force_arm(schemas::v1::KillSwitchReasonV1::ManualHalt, reason);
+    journal.write_event(clock_.now_ns(), "kill_switch_trip",
+                        nlohmann::json{{"detail", reason}}.dump());
     sm.transition(app::AppState::Flattening);
     order_manager.flatten_all(account);
     drain_sim_bus();
@@ -404,7 +449,9 @@ HyperliquidPaperSummary HyperliquidPaperSession::run(
         res.reason = res.exec_status;
       } else {
         auto intent = std::move(act.intent);
-        if (strategies.find(intent.asset_base) == strategies.end()) {
+        const auto mkit = latest_prices.find(intent.asset_base);
+        if (strategies.find(intent.asset_base) == strategies.end() || mkit == latest_prices.end() ||
+            mkit->second <= 0) {
           res.ok = false;
           res.outcome = "reject";
           res.reason = "invalid_intent";
@@ -412,33 +459,81 @@ HyperliquidPaperSummary HyperliquidPaperSession::run(
                        coins_csv + ")";
           emit_event("warn", "Paper manual order rejected: " + res.detail);
         } else {
-          if (intent.intent_uuid.empty()) intent.intent_uuid = ulid.next();
-          if (intent.strategy_name.empty()) intent.strategy_name = "manual_terminal";
-          intent.emitted_at_ns = clock_.now_ns();
-          const auto decision = engine.evaluate(intent);
-          res.outcome = nlohmann::json(decision.outcome).get<std::string>();
-          res.reason = nlohmann::json(decision.reason).get<std::string>();
-          res.detail = decision.detail;
-          if (decision.outcome == schemas::v1::RiskOutcomeV1::Reject ||
-              !decision.command.has_value()) {
+          const core::Price live_mark = mkit->second;
+          const bool is_long = (intent.kind == schemas::v1::IntentKindV1::OpenLong);
+          const core::Price stop_px = intent.stop_loss_price_micro.value_or(0);
+          const std::int64_t slip_bps = std::max(0, runtime_cfg_.limits.slippage_buffer_bps);
+          const core::Price ioc_limit = is_long
+              ? static_cast<core::Price>(
+                    (static_cast<__int128>(intent.suggested_entry_price_micro) *
+                     (10000 + slip_bps)) /
+                    10000)
+              : static_cast<core::Price>(
+                    (static_cast<__int128>(intent.suggested_entry_price_micro) *
+                     std::max<std::int64_t>(1, 10000 - slip_bps)) /
+                    10000);
+          const bool stop_ok =
+              stop_px > 0 && (is_long ? (stop_px < live_mark) : (stop_px > live_mark));
+          const bool tp_ok =
+              !intent.take_profit_price_micro.has_value() ||
+              (is_long ? (*intent.take_profit_price_micro > live_mark)
+                       : (*intent.take_profit_price_micro < live_mark));
+          const bool ioc_marketable =
+              is_long ? (live_mark <= ioc_limit) : (live_mark >= ioc_limit);
+          if (!stop_ok) {
             res.ok = false;
-            emit_event("warn", "Paper manual order rejected (" + intent.asset_base + "): " +
-                                   res.reason);
+            res.outcome = "reject";
+            res.reason = "invalid_stop_geometry";
+            res.detail = "stop $" + core::format_price_micro(stop_px) +
+                         " must lie on loss side of live mark $" +
+                         core::format_price_micro(live_mark);
+            emit_event("warn", "Paper manual order rejected: " + res.detail);
+          } else if (!tp_ok) {
+            res.ok = false;
+            res.outcome = "reject";
+            res.reason = "invalid_intent";
+            res.detail = "take-profit already crossed live mark $" +
+                         core::format_price_micro(live_mark);
+            emit_event("warn", "Paper manual order rejected: " + res.detail);
+          } else if (!ioc_marketable) {
+            res.ok = false;
+            res.outcome = "reject";
+            res.reason = "unfilled_ioc";
+            res.detail = "live mark $" + core::format_price_micro(live_mark) +
+                         " outside IOC limit $" + core::format_price_micro(ioc_limit);
+            emit_event("warn", "Paper manual order unfilled IOC: " + res.detail);
           } else {
-            ++orders_sent;
-            const auto& cmd = *decision.command;
-            const auto rep = order_manager.execute(cmd);
-            drain_sim_bus();
-            res.exec_status = nlohmann::json(rep.status).get<std::string>();
-            res.detail = rep.detail;
-            res.qty_nano =
-                rep.filled_quantity_nano > 0 ? rep.filled_quantity_nano : cmd.quantity_nano;
-            res.avg_fill_micro = rep.average_fill_price_micro > 0 ? rep.average_fill_price_micro
-                                                                  : cmd.entry_limit_price_micro;
-            res.ok = (rep.status == schemas::v1::ExecutionStatusV1::Filled ||
-                      rep.status == schemas::v1::ExecutionStatusV1::PartiallyFilled ||
-                      rep.status == schemas::v1::ExecutionStatusV1::Accepted);
-            if (!res.ok) res.reason = res.exec_status;
+            // Re-anchor entry to live_mark so RiskEngine enforces exact Risk Budget, Open Heat,
+            // and LeverageCap at the actual ExchangeSimulator fill price (Long & Short parity).
+            intent.suggested_entry_price_micro = live_mark;
+            if (intent.intent_uuid.empty()) intent.intent_uuid = ulid.next();
+            if (intent.strategy_name.empty()) intent.strategy_name = "manual_terminal";
+            intent.emitted_at_ns = clock_.now_ns();
+            const auto decision = engine.evaluate(intent);
+            res.outcome = nlohmann::json(decision.outcome).get<std::string>();
+            res.reason = nlohmann::json(decision.reason).get<std::string>();
+            res.detail = decision.detail;
+            if (decision.outcome == schemas::v1::RiskOutcomeV1::Reject ||
+                !decision.command.has_value()) {
+              res.ok = false;
+              emit_event("warn", "Paper manual order rejected (" + intent.asset_base + "): " +
+                                     res.reason);
+            } else {
+              ++orders_sent;
+              const auto& cmd = *decision.command;
+              const auto rep = order_manager.execute(cmd);
+              drain_sim_bus();
+              res.exec_status = nlohmann::json(rep.status).get<std::string>();
+              res.detail = rep.detail;
+              res.qty_nano =
+                  rep.filled_quantity_nano > 0 ? rep.filled_quantity_nano : cmd.quantity_nano;
+              res.avg_fill_micro = rep.average_fill_price_micro > 0 ? rep.average_fill_price_micro
+                                                                    : cmd.entry_limit_price_micro;
+              res.ok = (rep.status == schemas::v1::ExecutionStatusV1::Filled ||
+                        rep.status == schemas::v1::ExecutionStatusV1::PartiallyFilled ||
+                        rep.status == schemas::v1::ExecutionStatusV1::Accepted);
+              if (!res.ok) res.reason = res.exec_status;
+            }
           }
         }
       }
@@ -517,11 +612,15 @@ HyperliquidPaperSummary HyperliquidPaperSession::run(
                   ++ticks_processed;
                   batch_dirty = true;
 
-                  if (ws_connected && saw_tick_since_connect &&
-                      sm.state() == app::AppState::Blind) {
-                    sm.transition(app::AppState::Live);
-                    ++summary.blind_recoveries;
-                    emit_event("ok", "Paper WS ticks resumed -> recovered BLIND -> LIVE");
+                  if (ws_connected && saw_tick_since_connect) {
+                    if (sm.state() == app::AppState::Reconciling) {
+                      sm.transition(app::AppState::Live);
+                      emit_event("ok", "Paper WS live ticks active -> LIVE");
+                    } else if (sm.state() == app::AppState::Blind) {
+                      sm.transition(app::AppState::Live);
+                      ++summary.blind_recoveries;
+                      emit_event("ok", "Paper WS ticks resumed -> recovered BLIND -> LIVE");
+                    }
                   }
 
                   if (simulator.tick(e)) {
@@ -544,11 +643,17 @@ HyperliquidPaperSummary HyperliquidPaperSession::run(
                   if (e.at_ns >= next_day_ns) {
                     engine.set_daily_snapshot(m.equity);
                     next_day_ns = core::Clock::next_utc_midnight_ns(e.at_ns);
+                    const auto as = account.snapshot();
+                    journal.write_snapshot({e.at_ns, as.balance, as.unrealized_pnl,
+                                            as.isolated_margin, as.equity, as.high_water_mark,
+                                            "daily_reset"});
                   }
 
                   auto trip = kill.check_floating_values(m.equity, m.high_water_mark, rules);
                   if (!trip) trip = kill.check_daily_values(m.equity, rules, engine.daily_snapshot());
                   if (trip) {
+                    journal.write_event(trip->at_ns, "kill_switch_trip",
+                                        nlohmann::json{{"detail", trip->detail}}.dump());
                     sm.transition(app::AppState::Flattening);
                     order_manager.flatten_all(account);
                     drain_sim_bus();

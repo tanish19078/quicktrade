@@ -287,27 +287,32 @@ int HyperliquidRunner::run_paper(const config::RuntimeConfig& cfg,
     std::cout << "  [" << level << "] " << msg << "\n" << std::flush;
   };
 
-  HyperliquidPaperSession session(cfg, std::move(pcfg), http, ws, clock, std::move(cbs));
-  const std::atomic<bool> no_kill{false};
-  const auto sum = session.run(g_stop_requested, no_kill);
+  try {
+    HyperliquidPaperSession session(cfg, std::move(pcfg), http, ws, clock, std::move(cbs));
+    const std::atomic<bool> no_kill{false};
+    const auto sum = session.run(g_stop_requested, no_kill);
 
-  if (!sum.ok) {
-    std::cerr << "ERROR: " << sum.error << "\n";
+    if (!sum.ok) {
+      std::cerr << "ERROR: " << sum.error << "\n";
+      return 1;
+    }
+
+    std::cout << "--- hyperliquid paper session ended ---\n"
+              << "strategy: " << sum.display_strategy_name
+              << " | ticks: " << sum.ticks_processed
+              << " | warmup: " << sum.warmup_candles_loaded
+              << " | orders: " << sum.orders_sent
+              << " | fills: " << sum.fills
+              << " | W/L: " << sum.wins << "/" << sum.losses
+              << " | BE: " << sum.breakeven_moves
+              << " | state: " << app::to_string(sum.final_state)
+              << " | equity: $" << core::format_money_micro(sum.final_equity_micro)
+              << " | max_dd: $" << core::format_money_micro(sum.max_drawdown_micro) << "\n";
+    return sum.kill_switch_armed ? 1 : 0;
+  } catch (const std::exception& e) {
+    std::cerr << "ERROR: paper session failed: " << e.what() << "\n";
     return 1;
   }
-
-  std::cout << "--- hyperliquid paper session ended ---\n"
-            << "strategy: " << sum.display_strategy_name
-            << " | ticks: " << sum.ticks_processed
-            << " | warmup: " << sum.warmup_candles_loaded
-            << " | orders: " << sum.orders_sent
-            << " | fills: " << sum.fills
-            << " | W/L: " << sum.wins << "/" << sum.losses
-            << " | BE: " << sum.breakeven_moves
-            << " | state: " << app::to_string(sum.final_state)
-            << " | equity: $" << core::format_money_micro(sum.final_equity_micro)
-            << " | max_dd: $" << core::format_money_micro(sum.max_drawdown_micro) << "\n";
-  return sum.kill_switch_armed ? 1 : 0;
 }
 
 int HyperliquidRunner::run() {

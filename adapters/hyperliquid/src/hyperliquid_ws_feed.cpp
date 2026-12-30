@@ -227,10 +227,24 @@ std::vector<std::string> parse_asset_list(std::string_view csv) {
       tok.remove_suffix(1);
     }
     if (!tok.empty()) {
-      std::string upper(tok);
-      for (char& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-      if (std::find(out.begin(), out.end(), upper) == out.end()) {
-        out.push_back(std::move(upper));
+      std::string sym(tok);
+      const auto colon = sym.find(':');
+      if (colon != std::string::npos && colon > 0) {
+        for (std::size_t i = 0; i < colon; ++i) {
+          sym[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(sym[i])));
+        }
+        for (std::size_t i = colon + 1; i < sym.size(); ++i) {
+          sym[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(sym[i])));
+        }
+      } else if (sym.size() >= 2 && sym[0] == 'k') {
+        for (std::size_t i = 1; i < sym.size(); ++i) {
+          sym[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(sym[i])));
+        }
+      } else {
+        for (char& c : sym) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+      }
+      if (std::find(out.begin(), out.end(), sym) == out.end()) {
+        out.push_back(std::move(sym));
       }
     }
     if (comma == std::string_view::npos) break;

@@ -178,12 +178,15 @@ export HYPERLIQUID_PRIVATE_KEY="0x..."
 | `--hl-ws-check` | `false` | Read-only Hyperliquid WebSocket `allMids` streaming smoke check |
 | `--hl-fetch-candles COINS INT H OUT` | — | Fetch real historical Hyperliquid OHLCV candles to backtest CSV (no key) |
 | `--ws-seconds N` | `6` | Duration in seconds for `--hl-ws-check` |
+| `--paper-hl` | `false` | Zero-key live paper trading on real Hyperliquid WS feeds (Mainnet default) |
+| `--testnet-feed` | `false` | Use Hyperliquid Testnet public feed in `--paper-hl` mode |
+| `--no-warmup` | `false` | Skip initial 1m historical candle warmup in `--paper-hl` mode |
 | `--live-hl` | `false` | Run live Hyperliquid Perps session (defaults to Testnet + WebSocket) |
 | `--rest-only` | `false` | Use REST polling instead of WebSocket in `--live-hl` mode |
 | `--dry-run` | `false` | Run full live reconcile + EIP-712 signing without sending `POST /exchange` |
 | `--mainnet` | `false` | Target `https://api.hyperliquid.xyz` (requires `--i-understand-mainnet`) |
 | `--i-understand-mainnet` | `false` | Explicit safety opt-in paired with `--mainnet` |
-| `--asset` / `--assets COINS` | `BTC` | Comma-separated perp symbol(s) for `--sim`, `--live-hl`, or `--hl-ws-check` (e.g. `BTC,ETH,SOL`) |
+| `--asset` / `--assets COINS` | `BTC` | Comma-separated perp symbol(s) for `--sim`, `--paper-hl`, `--live-hl`, or `--hl-ws-check` (e.g. `BTC,ETH,SOL`) |
 | `--poll-ms N` | `2000` | REST poll interval in ms for `--rest-only` (clamped `>= 250`) |
 | `--max-polls N` | `0` | Exit after `N` ticks/polls (`0` = run until `SIGINT`/`SIGTERM` or kill-switch trip) |
 | `--strategy NAME` | config default | Override strategy (`adaptive`, `momentum`, `range_mr`, `donchian`, `ma_cross`) |

@@ -557,6 +557,7 @@ HyperliquidSessionSummary HyperliquidSession::run(
   bool halted = false;
 
   auto trigger_manual_kill = [&]() -> bool {
+    if (halted) return true;
     if (!kill_req.load(std::memory_order_acquire)) return false;
     std::string reason = kill_reason_fn ? kill_reason_fn() : std::string{};
     if (reason.empty()) reason = "manual_halt";

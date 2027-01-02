@@ -15,6 +15,7 @@ struct Position {
   core::Money realized_pnl{0};
   core::Money margin_used{0};
   core::Price stop_price{0};
+  std::uint32_t tag{0};  // optional caller-assigned dense ID for O(1) mark updates
 
   bool is_flat() const { return quantity == 0; }
 

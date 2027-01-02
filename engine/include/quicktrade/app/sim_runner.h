@@ -39,6 +39,7 @@ class SimRunner {
   struct Summary {
     std::string strategy;
     std::size_t ticks{0};
+    std::size_t ticks_processed{0};
     std::size_t intents_emitted{0};
     std::size_t intents_approved{0};
     std::size_t intents_rejected{0};

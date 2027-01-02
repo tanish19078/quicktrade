@@ -1,10 +1,12 @@
 #include "quicktrade/app/sim_runner.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -325,40 +327,131 @@ SimRunner::Summary SimRunner::run_ticks(std::span<const schemas::v1::TickV1> tic
   strategy::MarketSnapshot snap;
   struct RunnerAssetSlot {
     std::string base;
+    std::size_t sim_slot_idx{0};
     strategy::MarketSnapshot::AssetState* state{nullptr};
     strategy::Strategy* strategy{nullptr};
+    bool has_open_position{false};
   };
+  struct RunnerLutEntry {
+    std::uint64_t key{0};
+    std::uint32_t slot_idx{0};
+  };
+  std::array<RunnerLutEntry, 32> slot_lut_{};
+  auto pack_short_sym = [](std::string_view sv) noexcept -> std::uint64_t {
+    const auto* p = reinterpret_cast<const unsigned char*>(sv.data());
+    switch (sv.size()) {
+      case 3: {
+        std::uint16_t lo;
+        std::memcpy(&lo, p, 2);
+        return 4ULL | (static_cast<std::uint64_t>(lo) << 8) |
+               (static_cast<std::uint64_t>(p[2]) << 24);
+      }
+      case 4: {
+        std::uint32_t w;
+        std::memcpy(&w, p, 4);
+        return 5ULL | (static_cast<std::uint64_t>(w) << 8);
+      }
+      case 2: {
+        std::uint16_t lo;
+        std::memcpy(&lo, p, 2);
+        return 3ULL | (static_cast<std::uint64_t>(lo) << 8);
+      }
+      case 5: {
+        std::uint32_t w;
+        std::memcpy(&w, p, 4);
+        return 6ULL | (static_cast<std::uint64_t>(w) << 8) |
+               (static_cast<std::uint64_t>(p[4]) << 40);
+      }
+      case 6: {
+        std::uint32_t w;
+        std::uint16_t hi;
+        std::memcpy(&w, p, 4);
+        std::memcpy(&hi, p + 4, 2);
+        return 7ULL | (static_cast<std::uint64_t>(w) << 8) |
+               (static_cast<std::uint64_t>(hi) << 40);
+      }
+      case 7: {
+        std::uint32_t w;
+        std::uint16_t hi;
+        std::memcpy(&w, p, 4);
+        std::memcpy(&hi, p + 4, 2);
+        return 8ULL | (static_cast<std::uint64_t>(w) << 8) |
+               (static_cast<std::uint64_t>(hi) << 40) |
+               (static_cast<std::uint64_t>(p[6]) << 56);
+      }
+      case 1:
+        return 2ULL | (static_cast<std::uint64_t>(p[0]) << 8);
+      default:
+        return 0ULL;
+    }
+  };
+  auto sym_lut_idx = [](std::uint64_t key) noexcept -> std::size_t {
+    return static_cast<std::size_t>((key * 0x9E3779B97F4A7C15ULL) >> 59);
+  };
+
   std::vector<RunnerAssetSlot> asset_slots;
   asset_slots.reserve(strategies.size() + 4);
-  auto resolve_slot = [&](const std::string& base) -> RunnerAssetSlot& {
-    for (auto& sl : asset_slots) {
-      if (sl.base == base) return sl;
+  auto resolve_slot_idx = [&](std::string_view base) -> std::size_t {
+    const std::uint64_t key = pack_short_sym(base);
+    if (key != 0) [[likely]] {
+      const auto& e = slot_lut_[sym_lut_idx(key)];
+      if (e.key == key) [[likely]] return e.slot_idx;
     }
-    auto* st = &snap.asset(base);
-    auto sit = strategies.find(base);
+    for (std::size_t i = 0; i < asset_slots.size(); ++i) {
+      if (asset_slots[i].base == base) {
+        if (key != 0) {
+          slot_lut_[sym_lut_idx(key)] = RunnerLutEntry{key, static_cast<std::uint32_t>(i)};
+        }
+        return i;
+      }
+    }
+    std::string base_str(base);
+    auto* st = &snap.asset(base_str);
+    auto sit = strategies.find(base_str);
     if (sit == strategies.end()) {
-      auto s = strategy::load_strategy(strat_name, params_path, base);
-      if (s) sit = strategies.emplace(base, std::move(s)).first;
+      auto s = strategy::load_strategy(strat_name, params_path, base_str);
+      if (s) sit = strategies.emplace(base_str, std::move(s)).first;
     }
-    asset_slots.push_back(
-        RunnerAssetSlot{base, st, (sit != strategies.end()) ? sit->second.get() : nullptr});
-    return asset_slots.back();
+    const std::size_t sim_idx = simulator.register_asset(base_str);
+    const std::size_t idx = asset_slots.size();
+    asset_slots.push_back(RunnerAssetSlot{
+        std::move(base_str), sim_idx, st,
+        (sit != strategies.end()) ? sit->second.get() : nullptr, false});
+    if (key != 0) {
+      slot_lut_[sym_lut_idx(key)] = RunnerLutEntry{key, static_cast<std::uint32_t>(idx)};
+    }
+    return idx;
   };
+  for (const auto& [coin, _] : strategies) {
+    (void)resolve_slot_idx(coin);
+  }
+
   std::int64_t next_day_ns = (start_ns / core::Clock::kNsPerDay + 1) * core::Clock::kNsPerDay;
   auto metrics = account.fast_metrics();
   bool acct_dirty = false;
+  bool positions_dirty = false;
   core::Money last_checked_equity = sum.initial_equity_micro;
   core::Money daily_snap = engine.daily_snapshot();
+  snap.equity = metrics.equity;
+  snap.overall_headroom =
+      std::max<core::Money>(metrics.equity - rules.dd_floor_from(metrics.high_water_mark), 0);
+  snap.daily_headroom =
+      std::max<core::Money>(metrics.equity - rules.daily_floor_from(daily_snap), 0);
   int trade_stat_n = 0;
   double trade_mean = 0.0;
   double trade_m2 = 0.0;
   double trade_downside_sq = 0.0;
 
   for (const auto& t : ticks) {
+    ++sum.ticks_processed;
     clock.set(t.at_ns);
 
-    if (simulator.tick(t)) [[unlikely]] {
+    const std::size_t ridx = resolve_slot_idx(t.base);
+    auto& slot = asset_slots[ridx];
+
+    if (simulator.tick_slot(slot.sim_slot_idx, t.mark_micro, t.at_ns)) [[unlikely]] {
       acct_dirty = true;
+      positions_dirty = true;
       bus.drain([&](core::Event& ev) {
         std::visit(
             [&](auto&& e) {
@@ -395,30 +488,41 @@ SimRunner::Summary SimRunner::run_ticks(std::span<const schemas::v1::TickV1> tic
       });
     }
 
-    auto& slot = resolve_slot(t.base);
     auto* cached_state = slot.state;
     auto* cached_strategy = slot.strategy;
     cached_state->push(t.mark_micro, t.at_ns);
     if (t.bid_micro > 0) cached_state->bid = t.bid_micro;
     if (t.ask_micro > 0) cached_state->ask = t.ask_micro;
+    snap.current = cached_state;
+    snap.current_base = slot.base;
+    snap.at_ns = t.at_ns;
 
     if (acct_dirty || metrics.open_positions > 0) {
       metrics = account.fast_metrics();
       acct_dirty = false;
+      if (positions_dirty) [[unlikely]] {
+        positions_dirty = false;
+        if (metrics.open_positions == 0) {
+          for (auto& sl : asset_slots) sl.has_open_position = false;
+        } else {
+          for (auto& sl : asset_slots) sl.has_open_position = account.has_open_position(sl.base);
+        }
+      }
       if (metrics.equity < sum.low_equity_micro) {
         sum.low_equity_micro = metrics.equity;
       }
+      snap.equity = metrics.equity;
+      snap.overall_headroom =
+          std::max<core::Money>(metrics.equity - rules.dd_floor_from(metrics.high_water_mark), 0);
+      snap.daily_headroom =
+          std::max<core::Money>(metrics.equity - rules.daily_floor_from(daily_snap), 0);
     }
-    snap.at_ns = t.at_ns;
-    snap.equity = metrics.equity;
-    snap.overall_headroom =
-        std::max<core::Money>(metrics.equity - rules.dd_floor_from(metrics.high_water_mark), 0);
-    snap.daily_headroom =
-        std::max<core::Money>(metrics.equity - rules.daily_floor_from(daily_snap), 0);
 
     if (t.at_ns >= next_day_ns) [[unlikely]] {
       daily_snap = metrics.equity;
       engine.set_daily_snapshot(daily_snap);
+      snap.daily_headroom =
+          std::max<core::Money>(metrics.equity - rules.daily_floor_from(daily_snap), 0);
       next_day_ns = (t.at_ns / core::Clock::kNsPerDay + 1) * core::Clock::kNsPerDay;
       ++sum.daily_resets;
     }
@@ -436,10 +540,7 @@ SimRunner::Summary SimRunner::run_ticks(std::span<const schemas::v1::TickV1> tic
     }
     last_checked_equity = metrics.equity;
 
-    const bool can_enter = (strategies.size() <= 1)
-                               ? (metrics.open_positions == 0)
-                               : !account.has_open_position(t.base);
-    if (cached_strategy && can_enter) {
+    if (cached_strategy && !slot.has_open_position) {
       if (auto intent = cached_strategy->on_market(snap)) [[unlikely]] {
         ++sum.intents_emitted;
         if (intent->intent_uuid.empty()) intent->intent_uuid = ulid.next();
@@ -450,6 +551,8 @@ SimRunner::Summary SimRunner::run_ticks(std::span<const schemas::v1::TickV1> tic
           ++sum.intents_approved;
           order_manager.execute(*d.command);
           acct_dirty = true;
+          positions_dirty = true;
+          slot.has_open_position = account.has_open_position(slot.base);
         }
       }
     }
@@ -536,7 +639,7 @@ SimRunner::WalkForwardSummary SimRunner::run_walk_forward(
   };
 
   if (can_parallel) {
-    const unsigned hw = std::max(1u, std::min(4u, std::thread::hardware_concurrency()));
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
     const unsigned n_threads = std::min<unsigned>(static_cast<unsigned>(k), hw);
     std::atomic<int> next_fold{0};
     std::vector<std::thread> workers;
@@ -606,7 +709,7 @@ int SimRunner::run() {
   std::cout << "--- sim session ---\n"
             << "strategy: " << s.strategy << "\n"
             << "assets: " << coins_csv << "\n"
-            << "ticks_driven: " << s.ticks << "\n"
+            << "ticks_driven: " << s.ticks_processed << "\n"
             << "final_state: " << s.final_state << "\n"
             << "kill_switch_armed: " << (s.kill_switch_tripped ? "true" : "false")
             << (s.kill_switch_tripped ? " (" + s.kill_reason + ")" : "") << "\n"

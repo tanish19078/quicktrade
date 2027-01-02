@@ -40,6 +40,41 @@ void Account::update_position_mark_and_account(std::string_view pos_id,
   if (high_water_mark > high_water_mark_) high_water_mark_ = high_water_mark;
 }
 
+void Account::update_position_mark_and_account_tagged(
+    std::size_t& idx_hint,
+    std::uint32_t tag,
+    core::Price mark_price,
+    core::Money pos_unrealized_pnl,
+    core::Money balance,
+    core::Money total_unrealized_pnl,
+    core::Money isolated_position_margin,
+    core::Money cross_position_margin,
+    core::Money high_water_mark,
+    core::Price stop_price) noexcept {
+  Guard g(mu_, thread_safe_);
+  if (idx_hint < positions_.size() && positions_[idx_hint].tag == tag) [[likely]] {
+    auto& p = positions_[idx_hint];
+    p.mark_price = mark_price;
+    p.unrealized_pnl = pos_unrealized_pnl;
+    if (stop_price >= 0) p.stop_price = stop_price;
+  } else {
+    for (std::size_t i = 0; i < positions_.size(); ++i) {
+      if (positions_[i].tag == tag) {
+        idx_hint = i;
+        positions_[i].mark_price = mark_price;
+        positions_[i].unrealized_pnl = pos_unrealized_pnl;
+        if (stop_price >= 0) positions_[i].stop_price = stop_price;
+        break;
+      }
+    }
+  }
+  balance_ = balance;
+  total_unrealized_pnl_ = total_unrealized_pnl;
+  isolated_position_margin_ = isolated_position_margin;
+  cross_position_margin_ = cross_position_margin;
+  if (high_water_mark > high_water_mark_) high_water_mark_ = high_water_mark;
+}
+
 void Account::upsert_position(Position p) {
   Guard g(mu_, thread_safe_);
   if (p.is_flat()) {

@@ -131,12 +131,16 @@ int run_benchmarks(const quicktrade::config::RuntimeConfig& cfg) {
         static_cast<double>(
             std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count()) /
         1000.0;
-    const double tps = (100'000.0 / ms) * 1000.0;
+    const double processed = sum.ticks_processed > 0
+                                 ? static_cast<double>(sum.ticks_processed)
+                                 : 100'000.0;
+    const double tps = (processed / ms) * 1000.0;
     std::cout << "100k ticks [" << std::left << std::setw(17) << s.name << "] : "
               << std::right << std::setw(6) << ms << " ms  ("
               << std::setw(9) << (tps / 1e6) << " M ticks/s, "
-              << (ms * 1e6 / 100'000.0) << " ns/tick, trades=" << sum.intents_approved
-              << ")\n";
+              << (ms * 1e6 / processed) << " ns/tick, processed=" << sum.ticks_processed
+              << ", trades=" << sum.intents_approved
+              << ", state=" << sum.final_state << ")\n";
   }
   return 0;
 }

@@ -214,10 +214,38 @@ int main(int argc, char** argv) {
       std::string error;
     };
     const std::size_t n_strats = cfg.strategies.size();
-    std::vector<Row> rows(n_strats);
+    const int k_folds = (walk_forward_folds >= 2) ? walk_forward_folds : 0;
+    const auto all_ticks = feeder.ticks();
+    const std::size_t fold_sz = (k_folds >= 2) ? (all_ticks.size() / static_cast<std::size_t>(k_folds)) : 0;
 
-    auto run_strategy_idx = [&](std::size_t idx) {
-      const auto& entry = cfg.strategies[idx];
+    std::vector<Row> rows(n_strats);
+    std::vector<std::vector<quicktrade::app::SimRunner::Summary>> wf_fold_sums(n_strats);
+    std::vector<std::vector<std::uint8_t>> wf_fold_oks(n_strats);
+    for (std::size_t i = 0; i < n_strats; ++i) {
+      rows[i].name = cfg.strategies[i].name;
+      if (k_folds >= 2 && fold_sz > 0) {
+        wf_fold_sums[i].resize(static_cast<std::size_t>(k_folds));
+        wf_fold_oks[i].assign(static_cast<std::size_t>(k_folds), 0);
+      }
+    }
+
+    // Flatten all independent (strategy, full/fold) runs into one lock-free work queue
+    // so every hardware core stays busy with zero straggler tail.
+    struct Job {
+      std::size_t strat_idx;
+      int fold_idx;  // -1 = full dataset, 0..k_folds-1 = OOS walk-forward fold
+    };
+    std::vector<Job> jobs;
+    jobs.reserve(n_strats * static_cast<std::size_t>(1 + (fold_sz > 0 ? k_folds : 0)));
+    for (std::size_t s = 0; s < n_strats; ++s) {
+      jobs.push_back({s, -1});
+      if (k_folds >= 2 && fold_sz > 0) {
+        for (int f = 0; f < k_folds; ++f) jobs.push_back({s, f});
+      }
+    }
+
+    auto run_job = [&](const Job& job) {
+      const auto& entry = cfg.strategies[job.strat_idx];
       quicktrade::app::SimRunner::Config rc{
           .strategy_name = entry.name,
           .params_path = entry.params_path,
@@ -229,45 +257,87 @@ int main(int argc, char** argv) {
       };
       quicktrade::app::SimRunner runner(cfg, rc);
       bool ok = false;
-      Row r;
-      r.name = entry.name;
-      r.full = runner.run_ticks(feeder.ticks(), &ok);
-      if (!ok) {
-        r.error = "failed to load strategy " + entry.name;
-        rows[idx] = std::move(r);
-        return;
-      }
-      if (walk_forward_folds >= 2) {
-        bool wf_ok = false;
-        r.wf = runner.run_walk_forward(feeder.ticks(), walk_forward_folds, &wf_ok);
-        if (!wf_ok) {
-          r.error = "walk-forward failed for strategy " + entry.name;
-          rows[idx] = std::move(r);
-          return;
+      if (job.fold_idx < 0) {
+        auto sum = runner.run_ticks(all_ticks, &ok);
+        if (!ok) {
+          rows[job.strat_idx].error = "failed to load strategy " + entry.name;
+        } else {
+          rows[job.strat_idx].full = std::move(sum);
+        }
+      } else {
+        const std::size_t start = static_cast<std::size_t>(job.fold_idx) * fold_sz;
+        const std::size_t count =
+            (job.fold_idx == k_folds - 1) ? (all_ticks.size() - start) : fold_sz;
+        auto sum = runner.run_ticks(all_ticks.subspan(start, count), &ok);
+        if (ok) {
+          wf_fold_sums[job.strat_idx][static_cast<std::size_t>(job.fold_idx)] = std::move(sum);
+          wf_fold_oks[job.strat_idx][static_cast<std::size_t>(job.fold_idx)] = 1;
         }
       }
-      rows[idx] = std::move(r);
     };
 
-    if (feeder.size() >= 50'000 && n_strats >= 2) {
-      const unsigned hw = std::max(1u, std::min(4u, std::thread::hardware_concurrency()));
-      const unsigned n_threads = std::min<unsigned>(static_cast<unsigned>(n_strats), hw);
-      std::atomic<std::size_t> next_idx{0};
+    const std::size_t total_tick_work =
+        all_ticks.size() * n_strats * (k_folds >= 2 ? 2u : 1u);
+    if (total_tick_work >= 40'000 && jobs.size() >= 2) {
+      const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+      const unsigned n_threads = std::min<unsigned>(static_cast<unsigned>(jobs.size()), hw);
+      std::atomic<std::size_t> next_job{0};
       std::vector<std::thread> workers;
       workers.reserve(n_threads);
       for (unsigned t = 0; t < n_threads; ++t) {
         workers.emplace_back([&]() {
           while (true) {
-            const std::size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= n_strats) break;
-            run_strategy_idx(idx);
+            const std::size_t idx = next_job.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= jobs.size()) break;
+            run_job(jobs[idx]);
           }
         });
       }
       for (auto& w : workers) w.join();
     } else {
-      for (std::size_t i = 0; i < n_strats; ++i) {
-        run_strategy_idx(i);
+      for (const auto& j : jobs) run_job(j);
+    }
+
+    if (k_folds >= 2) {
+      for (std::size_t s = 0; s < n_strats; ++s) {
+        if (!rows[s].error.empty()) continue;
+        quicktrade::app::SimRunner::WalkForwardSummary wf;
+        wf.folds_requested = k_folds;
+        if (fold_sz == 0) {
+          rows[s].error = "walk-forward failed for strategy " + rows[s].name;
+          continue;
+        }
+        double pf_sum = 0.0;
+        int pf_count = 0;
+        bool all_ok = true;
+        wf.folds.reserve(static_cast<std::size_t>(k_folds));
+        for (int f = 0; f < k_folds; ++f) {
+          if (!wf_fold_oks[s][static_cast<std::size_t>(f)]) {
+            all_ok = false;
+            break;
+          }
+          auto& fs = wf_fold_sums[s][static_cast<std::size_t>(f)];
+          if (wf.strategy.empty()) wf.strategy = fs.strategy;
+          if (!fs.kill_switch_tripped) ++wf.folds_survived;
+          if (fs.net_pnl_micro() > 0) ++wf.profitable_folds;
+          wf.total_net_pnl_micro += fs.net_pnl_micro();
+          if (fs.max_drawdown_micro > wf.worst_fold_dd_micro) {
+            wf.worst_fold_dd_micro = fs.max_drawdown_micro;
+          }
+          wf.total_funding_micro += fs.total_funding_micro;
+          wf.total_closes += fs.closes;
+          if (fs.closes > 0) {
+            pf_sum += std::min(fs.profit_factor(), 10.0);
+            ++pf_count;
+          }
+          wf.folds.push_back(std::move(fs));
+        }
+        if (!all_ok) {
+          rows[s].error = "walk-forward failed for strategy " + rows[s].name;
+          continue;
+        }
+        if (pf_count > 0) wf.avg_profit_factor = pf_sum / static_cast<double>(pf_count);
+        rows[s].wf = std::move(wf);
       }
     }
 

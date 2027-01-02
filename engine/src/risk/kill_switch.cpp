@@ -11,11 +11,14 @@ using schemas::v1::KillSwitchTripV1;
 
 constexpr int kBpsScale = 10000;
 
-int consumed_bps(core::Money consumed, core::Money total) noexcept {
-  if (total <= 0 || consumed <= 0) return 0;
-  __int128 v = static_cast<__int128>(consumed) * kBpsScale / static_cast<__int128>(total);
-  if (v > kBpsScale) v = kBpsScale;
-  return static_cast<int>(v);
+// Exact integer check for min(floor(consumed * 10000 / total), 10000) < trip_bps
+// with zero 128-bit software division (__divti3).
+inline bool below_trip_bps(core::Money consumed, core::Money total, int trip_bps) noexcept {
+  if (total <= 0 || consumed <= 0) return true;
+  if (trip_bps > kBpsScale) return true;
+  if (trip_bps <= 0) return false;
+  return static_cast<__int128>(consumed) * kBpsScale <
+         static_cast<__int128>(trip_bps) * static_cast<__int128>(total);
 }
 
 const char* reason_string(KillSwitchReasonV1 r) noexcept {
@@ -56,7 +59,7 @@ std::optional<KillSwitchTripV1> KillSwitch::check_floating_values(
   }
   const core::Money consumed = high_water_mark - equity;
   if (consumed <= 0) return std::nullopt;
-  if (consumed_bps(consumed, rules.max_overall_dd_abs) < tun_.floating_loss_trip_bps) {
+  if (below_trip_bps(consumed, rules.max_overall_dd_abs, tun_.floating_loss_trip_bps)) {
     return std::nullopt;
   }
   std::string detail =
@@ -87,7 +90,7 @@ std::optional<KillSwitchTripV1> KillSwitch::check_daily_values(
   if (armed() || rules.max_daily_loss_abs <= 0) return std::nullopt;
   const core::Money consumed = daily_snapshot - equity;
   if (consumed <= 0) return std::nullopt;
-  if (consumed_bps(consumed, rules.max_daily_loss_abs) < tun_.daily_loss_trip_bps) {
+  if (below_trip_bps(consumed, rules.max_daily_loss_abs, tun_.daily_loss_trip_bps)) {
     return std::nullopt;
   }
   std::string detail =

@@ -56,17 +56,19 @@ All strategies run over an O(1) prefix-sum mirrored `PriceRing` with exact `__in
 
 ## Benchmarks
 
-Measured with `./build/apps/agent/quicktrade_agent --bench` (Release `-O3 -march=native` + LTO, full RiskEngine + HMAC + SQLite WAL + ExchangeSimulator pipeline; **109/109 CTest passing**):
+Measured on Windows MSYS2 UCRT64 (Intel i7-12650HX, GCC 15.2) Release `-O3 -march=native` + LTO. `--bench` divides by **processed** ticks: several 100k seed-7 runs trip the kill switch before tick 100,000, so throughput is never inflated by dividing halt-shortened wall time by 100,000. Full RiskEngine + HMAC + SQLite WAL + ExchangeSimulator pipeline; **132/132 CTest passing**.
 
 | Benchmark | Measured |
 |---|---|
-| `PriceRing` push + SMA50 + SMA200 + ATR100 | **2.9 ns / tick** |
-| `ULID(x5) + HMAC-SHA256 sign + verify` (SHA-NI) | **1.07 µs / order** |
-| 100k ticks end-to-end (`ma_cross`) | **2.4 ms (41.6 M ticks/s)** |
-| 100k ticks end-to-end (`range_mr`) | **4.4 ms (22.6 M ticks/s)** |
-| 100k ticks end-to-end (`donchian_breakout`) | **4.5 ms (22.5 M ticks/s)** |
-| 100k ticks end-to-end (`momentum`) | **4.5 ms (22.0 M ticks/s)** |
-| 100k ticks end-to-end (`adaptive`, 234 trades) | **6.6 ms (15.1 M ticks/s)** |
+| `PriceRing` push + SMA50 + SMA200 + ATR100 | **2.6–2.9 ns / tick** |
+| `ULID(x5) + HMAC-SHA256 sign + verify` (SHA-NI) | **0.68–0.72 µs / order** |
+| 100k ticks (`ma_cross`, LIVE, 100000 processed) | **2.2 ms (44.9 M ticks/s, 22.3 ns/tick)** |
+| 100k ticks (`donchian_breakout`, HALTED at 96517) | **3.5 ms (27.9 M ticks/s, 35.9 ns/tick)** |
+| 100k ticks (`momentum`, HALTED at 94028) | **4.0 ms (23.6 M ticks/s, 42.3 ns/tick)** |
+| 100k ticks (`range_mr`, HALTED at 26602) | **1.7 ms (15.5 M ticks/s, 64.5 ns/tick)** |
+| 100k ticks (`adaptive`, HALTED at 24971) | **2.8 ms (8.9 M ticks/s, 112.8 ns/tick)** |
+
+A separate 2M-tick LIVE soak (kill limits raised so runs cannot halt) measures the steady hot path at **16.6 ns/tick (`ma_cross`)** to **38.0 ns/tick (`adaptive`)** single-asset, and **33.8 ns/tick (`momentum`)** to **47.6 ns/tick (`adaptive`)** on interleaved 3-asset (`BTC,ETH,SOL`) streams; a 200k-tick `--compare-all --walk-forward 4` sweep (25 full + fold runs including CSV parse) completes in **73 ms** across all CPU cores.
 
 ## Build & Test
 

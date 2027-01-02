@@ -58,6 +58,18 @@ class Account {
                                         core::Money high_water_mark,
                                         core::Price stop_price = -1);
 
+  // Zero-string-compare O(1) variant using caller-maintained index hint + integer tag.
+  void update_position_mark_and_account_tagged(std::size_t& idx_hint,
+                                               std::uint32_t tag,
+                                               core::Price mark_price,
+                                               core::Money pos_unrealized_pnl,
+                                               core::Money balance,
+                                               core::Money total_unrealized_pnl,
+                                               core::Money isolated_position_margin,
+                                               core::Money cross_position_margin,
+                                               core::Money high_water_mark,
+                                               core::Price stop_price = -1) noexcept;
+
   void upsert_position(Position p);
   void set_position_stop(std::string_view asset_base, core::Price stop_price);
   void raise_high_water_mark(core::Money hwm);

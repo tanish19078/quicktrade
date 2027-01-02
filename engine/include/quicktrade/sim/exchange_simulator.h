@@ -1,10 +1,12 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -46,8 +48,15 @@ class ExchangeSimulator final : public exec::OrderExecutor {
   ExchangeSimulator(SimConfig cfg, account::Account& mirror,
                     core::EventBus& bus, core::Clock& clock);
 
+  // Pre-register an asset symbol to obtain a stable dense slot index for O(1)
+  // zero-string-compare tick_slot() dispatch.
+  std::size_t register_asset(std::string_view base);
+
   // Advance simulated market by one tick. Returns true if any event was published.
   bool tick(const schemas::v1::TickV1& t);
+
+  // Direct dense-slot tick fast path (identical semantics to tick(TickV1)).
+  bool tick_slot(std::size_t slot_idx, core::Price mark_micro, core::Nanos at_ns);
 
   schemas::v1::ExecutionReportV1 place(const schemas::v1::OrderCommandV1& cmd) override;
   schemas::v1::ExecutionReportV1 cancel_all() override;
@@ -79,6 +88,8 @@ class ExchangeSimulator final : public exec::OrderExecutor {
  private:
   struct Holding {
     std::string pos_id;
+    std::uint32_t slot_tag{0};
+    std::size_t mirror_pos_idx{0};
     core::PositionSide side{core::PositionSide::Long};
     core::Qty qty{0};
     core::Price avg_entry{0};
@@ -135,12 +146,20 @@ class ExchangeSimulator final : public exec::OrderExecutor {
     core::Price* mark_ptr{nullptr};
     Holding* holding_ptr{nullptr};
   };
-  std::size_t get_or_create_slot_idx_(const std::string& base);
+  struct SlotLutEntry {
+    std::uint64_t key{0};
+    std::uint32_t slot_idx{0};
+  };
+  static constexpr std::size_t kSlotLutMask = 31;
+
+  std::size_t get_or_create_slot_idx_(std::string_view base);
+  bool tick_slot_unlocked_(std::size_t slot_idx, core::Price mark_micro, core::Nanos at_ns);
 
   std::uint64_t rng_state_;
   std::unordered_map<std::string, Holding> holdings_;
   std::unordered_map<std::string, core::Price> last_mark_;
   std::vector<AssetSlot> asset_slots_;
+  std::array<SlotLutEntry, 32> slot_lut_{};
   std::vector<PendingFill> pending_;
   std::deque<schemas::v1::AccountSnapshotV1> stale_buffer_;
   core::Money balance_;
@@ -149,6 +168,7 @@ class ExchangeSimulator final : public exec::OrderExecutor {
   core::Money max_drawdown_{0};
   core::Money total_fees_{0};
   core::Money total_funding_micro_{0};
+  core::Nanos funding_interval_ns_{0};
   core::Nanos next_funding_ns_{0};
   core::Money gross_profit_{0};
   core::Money gross_loss_{0};

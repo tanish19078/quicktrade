@@ -2,6 +2,7 @@
 #include "quicktrade/risk/trailing_stop.h"
 
 #include <algorithm>
+#include <cstring>
 
 namespace quicktrade::sim {
 
@@ -14,6 +15,61 @@ using schemas::v1::OrderCommandV1;
 using schemas::v1::PositionStatusV1;
 using schemas::v1::PositionUpdateV1;
 using schemas::v1::TickV1;
+
+// Pure-register short ASCII symbol packer (len 1..7, zero stack / zero memcpy call)
+// for O(1) L1-resident LUT lookup across single- and multi-asset interleaved streams.
+inline std::uint64_t pack_short_sym(std::string_view sv) noexcept {
+  const auto* p = reinterpret_cast<const unsigned char*>(sv.data());
+  switch (sv.size()) {
+    case 3: {
+      std::uint16_t lo;
+      std::memcpy(&lo, p, 2);
+      return 4ULL | (static_cast<std::uint64_t>(lo) << 8) |
+             (static_cast<std::uint64_t>(p[2]) << 24);
+    }
+    case 4: {
+      std::uint32_t w;
+      std::memcpy(&w, p, 4);
+      return 5ULL | (static_cast<std::uint64_t>(w) << 8);
+    }
+    case 2: {
+      std::uint16_t lo;
+      std::memcpy(&lo, p, 2);
+      return 3ULL | (static_cast<std::uint64_t>(lo) << 8);
+    }
+    case 5: {
+      std::uint32_t w;
+      std::memcpy(&w, p, 4);
+      return 6ULL | (static_cast<std::uint64_t>(w) << 8) |
+             (static_cast<std::uint64_t>(p[4]) << 40);
+    }
+    case 6: {
+      std::uint32_t w;
+      std::uint16_t hi;
+      std::memcpy(&w, p, 4);
+      std::memcpy(&hi, p + 4, 2);
+      return 7ULL | (static_cast<std::uint64_t>(w) << 8) |
+             (static_cast<std::uint64_t>(hi) << 40);
+    }
+    case 7: {
+      std::uint32_t w;
+      std::uint16_t hi;
+      std::memcpy(&w, p, 4);
+      std::memcpy(&hi, p + 4, 2);
+      return 8ULL | (static_cast<std::uint64_t>(w) << 8) |
+             (static_cast<std::uint64_t>(hi) << 40) |
+             (static_cast<std::uint64_t>(p[6]) << 56);
+    }
+    case 1:
+      return 2ULL | (static_cast<std::uint64_t>(p[0]) << 8);
+    default:
+      return 0ULL;
+  }
+}
+
+inline std::size_t sym_lut_index(std::uint64_t key) noexcept {
+  return static_cast<std::size_t>((key * 0x9E3779B97F4A7C15ULL) >> 59);
+}
 
 core::Price apply_slip(core::Price mark, bool is_buy, int bps) noexcept {
   const __int128 factor = is_buy ? (10000 + bps) : (10000 - bps);
@@ -40,7 +96,11 @@ ExchangeSimulator::ExchangeSimulator(SimConfig cfg, account::Account& mirror,
       clock_(clock),
       rng_state_(cfg_.seed ^ 0x9E3779B97F4A7C15ULL),
       balance_(cfg_.starting_balance),
-      hwm_(cfg_.starting_balance) {
+      hwm_(cfg_.starting_balance),
+      funding_interval_ns_(
+          (cfg_.funding_rate_ppm != 0 && cfg_.funding_interval_s > 0)
+              ? static_cast<core::Nanos>(cfg_.funding_interval_s) * 1'000'000'000LL
+              : 0) {
   mirror_.set_id(core::AccountId{cfg_.account_id});
   mirror_.clear_positions();
   mirror_.apply_account_update(balance_, 0, 0, 0, hwm_);
@@ -68,17 +128,33 @@ core::Money ExchangeSimulator::max_drawdown() const {
   return max_drawdown_;
 }
 
-std::size_t ExchangeSimulator::get_or_create_slot_idx_(const std::string& base) {
-  for (std::size_t i = 0; i < asset_slots_.size(); ++i) {
-    if (asset_slots_[i].base == base) return i;
+std::size_t ExchangeSimulator::register_asset(std::string_view base) {
+  Guard g(mu_, cfg_.thread_safe);
+  return get_or_create_slot_idx_(base);
+}
+
+std::size_t ExchangeSimulator::get_or_create_slot_idx_(std::string_view base) {
+  const std::uint64_t key = pack_short_sym(base);
+  if (key != 0) [[likely]] {
+    const auto& e = slot_lut_[sym_lut_index(key)];
+    if (e.key == key) [[likely]] return e.slot_idx;
   }
-  auto [mit, _] = last_mark_.try_emplace(base, 0);
+  for (std::size_t i = 0; i < asset_slots_.size(); ++i) {
+    if (asset_slots_[i].base == base) {
+      if (key != 0) slot_lut_[sym_lut_index(key)] = SlotLutEntry{key, static_cast<std::uint32_t>(i)};
+      return i;
+    }
+  }
+  std::string base_str(base);
+  auto [mit, _] = last_mark_.try_emplace(base_str, 0);
   Holding* hp = nullptr;
-  if (const auto hit = holdings_.find(base); hit != holdings_.end()) {
+  if (const auto hit = holdings_.find(base_str); hit != holdings_.end()) {
     hp = &hit->second;
   }
-  asset_slots_.push_back(AssetSlot{base, &mit->second, hp});
-  return asset_slots_.size() - 1;
+  const std::size_t idx = asset_slots_.size();
+  asset_slots_.push_back(AssetSlot{std::move(base_str), &mit->second, hp});
+  if (key != 0) slot_lut_[sym_lut_index(key)] = SlotLutEntry{key, static_cast<std::uint32_t>(idx)};
+  return idx;
 }
 
 void ExchangeSimulator::recompute_and_sync_mirror_() {
@@ -103,6 +179,7 @@ void ExchangeSimulator::recompute_and_sync_mirror_() {
     p.mark_price = mark;
     p.unrealized_pnl = u;
     p.stop_price = h.stop.value_or(0);
+    p.tag = h.slot_tag;
     mirror_.upsert_position(std::move(p));
   }
   total_upnl_ = total_upnl;
@@ -133,6 +210,7 @@ void ExchangeSimulator::sync_position_mirror_(const std::string& asset,
     p.unrealized_pnl = u;
     p.realized_pnl = realized_pnl;
     p.stop_price = h.stop.value_or(0);
+    p.tag = h.slot_tag;
     mirror_.upsert_position(std::move(p));
   }
 
@@ -181,6 +259,11 @@ void ExchangeSimulator::check_brackets_holding_(Holding& h, const std::string& a
       (cfg_.breakeven_trigger_r_bps <= 0 && cfg_.trail_distance_r_bps <= 0)) {
     return;
   }
+  // Fast exit: stop tightening can only trigger when mark sets a new favorable excursion.
+  if (is_long ? (h.best_mark > 0 && mark <= h.best_mark)
+              : (h.best_mark > 0 && mark >= h.best_mark)) [[likely]] {
+    return;
+  }
 
   const risk::StopTightenParams params{
       .breakeven_trigger_r_bps = cfg_.breakeven_trigger_r_bps,
@@ -203,29 +286,40 @@ void ExchangeSimulator::check_brackets_holding_(Holding& h, const std::string& a
 bool ExchangeSimulator::tick(const TickV1& t) {
   Guard g(mu_, cfg_.thread_safe);
   const std::size_t slot_idx = get_or_create_slot_idx_(t.base);
-  *asset_slots_[slot_idx].mark_ptr = t.mark_micro;
+  return tick_slot_unlocked_(slot_idx, t.mark_micro, t.at_ns);
+}
+
+bool ExchangeSimulator::tick_slot(std::size_t slot_idx, core::Price mark_micro, core::Nanos at_ns) {
+  Guard g(mu_, cfg_.thread_safe);
+  if (slot_idx >= asset_slots_.size()) [[unlikely]] return false;
+  return tick_slot_unlocked_(slot_idx, mark_micro, at_ns);
+}
+
+bool ExchangeSimulator::tick_slot_unlocked_(std::size_t slot_idx,
+                                            core::Price mark_micro,
+                                            core::Nanos at_ns) {
+  auto& slot = asset_slots_[slot_idx];
+  *slot.mark_ptr = mark_micro;
 
   const int fills_before = fills_emitted_;
   if (!pending_.empty()) [[unlikely]] {
     release_due_fills_();
   }
-  if (cfg_.funding_rate_ppm != 0 && cfg_.funding_interval_s > 0 && t.at_ns > 0) {
-    const core::Nanos interval_ns =
-        static_cast<core::Nanos>(cfg_.funding_interval_s) * 1'000'000'000LL;
+  if (funding_interval_ns_ > 0 && at_ns > 0) [[unlikely]] {
     if (next_funding_ns_ == 0) {
-      next_funding_ns_ = ((t.at_ns / interval_ns) + 1) * interval_ns;
-    } else if (t.at_ns >= next_funding_ns_) [[unlikely]] {
-      accrue_funding_(t.at_ns);
+      next_funding_ns_ = ((at_ns / funding_interval_ns_) + 1) * funding_interval_ns_;
+    } else if (at_ns >= next_funding_ns_) [[unlikely]] {
+      accrue_funding_(at_ns);
     }
   }
   if (active_holdings_ > 0) {
-    Holding* hp = asset_slots_[slot_idx].holding_ptr;
+    Holding* hp = slot.holding_ptr;
     if (hp && hp->qty > 0) {
       if (cfg_.honor_brackets) {
-        check_brackets_holding_(*hp, t.base, t.mark_micro);
+        check_brackets_holding_(*hp, slot.base, mark_micro);
       }
       if (hp->qty > 0) {
-        const core::Money delta = core::notional(t.mark_micro, hp->qty) - hp->entry_notional;
+        const core::Money delta = core::notional(mark_micro, hp->qty) - hp->entry_notional;
         const core::Money new_u = (hp->side == core::PositionSide::Long) ? delta : -delta;
         total_upnl_ += (new_u - hp->cached_upnl);
         hp->cached_upnl = new_u;
@@ -233,9 +327,9 @@ bool ExchangeSimulator::tick(const TickV1& t) {
         if (eq > hwm_) hwm_ = eq;
         const core::Money dd = hwm_ - eq;
         if (dd > max_drawdown_) max_drawdown_ = dd;
-        mirror_.update_position_mark_and_account(
-            hp->pos_id, t.mark_micro, new_u, balance_, total_upnl_, 0, 0, hwm_,
-            hp->stop.value_or(0));
+        mirror_.update_position_mark_and_account_tagged(
+            hp->mirror_pos_idx, hp->slot_tag, mark_micro, new_u, balance_, total_upnl_, 0, 0,
+            hwm_, hp->stop.value_or(0));
       }
     }
   }
@@ -249,7 +343,7 @@ bool ExchangeSimulator::tick(const TickV1& t) {
   s.total_unrealized_pnl_micro = mirror_.total_unrealized_pnl();
   s.high_water_mark_micro = hwm_;
   s.has_balance = s.has_upnl = s.has_hwm = true;
-  s.at_ns = t.at_ns;
+  s.at_ns = at_ns;
 
   const int max_buf = std::max(1, cfg_.stale_snapshot_ticks + 1);
   if (max_buf == 1 && cfg_.drop_snapshot_probability <= 0.0 &&
@@ -338,8 +432,10 @@ ExecutionReportV1 ExchangeSimulator::apply_entry_fill_(
   total_fees_ += fee;
 
   auto& h = holdings_[cmd.asset_base];
+  const std::size_t slot_idx = get_or_create_slot_idx_(cmd.asset_base);
   if (h.pos_id.empty()) h.pos_id = "sim_pos_" + cmd.asset_base;
-  asset_slots_[get_or_create_slot_idx_(cmd.asset_base)].holding_ptr = &h;
+  h.slot_tag = static_cast<std::uint32_t>(slot_idx + 1);
+  asset_slots_[slot_idx].holding_ptr = &h;
   PositionStatusV1 pos_status = PositionStatusV1::Opened;
   core::Money realized = 0;
 

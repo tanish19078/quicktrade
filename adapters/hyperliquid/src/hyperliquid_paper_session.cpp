@@ -631,6 +631,8 @@ HyperliquidPaperSummary HyperliquidPaperSession::run(
                   st.push(e.mark_micro, e.at_ns);
                   st.bid = e.mark_micro;
                   st.ask = e.mark_micro;
+                  snap.current = &st;
+                  snap.current_base = e.base;
 
                   const auto m = account.fast_metrics();
                   snap.at_ns = e.at_ns;

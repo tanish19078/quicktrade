@@ -616,6 +616,8 @@ HyperliquidSessionSummary HyperliquidSession::run(
     st.push(mid_micro, now_ns);
     st.bid = mid_micro;
     st.ask = mid_micro;
+    snap.current = &st;
+    snap.current_base = coin;
     ++ticks_processed;
 
     if (check_kill_and_midnight(now_ns)) return true;

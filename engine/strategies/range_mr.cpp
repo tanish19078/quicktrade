@@ -83,21 +83,24 @@ class RangeMR final : public Strategy {
       return std::nullopt;
     }
 
-    // O(1) exact integer rolling mean & __int128 variance (skip sqrt on 99.5% of ticks).
-    const double mean =
-        static_cast<double>(state.recent_marks.sum_last(window)) /
-        static_cast<double>(window);
-    const double var = state.recent_marks.variance_last(window);
+    // O(1) zero-division n^2-scaled variance & Bollinger stretch gates on 99.5% of ticks.
+    const auto vp = state.recent_marks.variance_parts_last(window);
+    const double dn = static_cast<double>(window);
+    const double sum_d = static_cast<double>(vp.sum);
+    const double var_n2 = static_cast<double>(vp.var_n2_num);
 
-    const double max_stdev =
-        std::max(mean, 1.0) * (params_.realised_vol_max_bps * 0.0001);
-    if (var > max_stdev * max_stdev) return std::nullopt;
+    const double max_stdev_n =
+        std::max(sum_d, dn) * (params_.realised_vol_max_bps * 0.0001);
+    if (var_n2 > max_stdev_n * max_stdev_n) return std::nullopt;
 
     const double mult = params_.bband_stdev_x * 0.01;
     const double mark = static_cast<double>(state.mark);
-    const double diff = mark - mean;
-    if (diff * diff < (mult * mult) * var) return std::nullopt;
+    const double diff_n = mark * dn - sum_d;
+    if (diff_n * diff_n < (mult * mult) * var_n2) return std::nullopt;
 
+    // Exact IEEE-754 mean/stdev only on the ~0.5% candidate breakout ticks.
+    const double mean = sum_d / dn;
+    const double var = var_n2 / (dn * dn);
     const double stdev = std::sqrt(var);
     const double upper = mean + mult * stdev;
     const double lower = mean - mult * stdev;

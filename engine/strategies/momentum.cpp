@@ -113,43 +113,89 @@ class Momentum final : public Strategy {
     const std::uint64_t now_seq = q.total_pushes();
     const std::uint64_t win_start = now_seq - bw;
     if (trend_up) {
-      if (last_hi_seq_ + 1 == now_seq && hi_seq_ >= win_start) {
+      if (hi_seq_ >= win_start && hi_seq_ < now_seq) {
         const Price entering = q[q.size() - 2];
         if (entering >= cached_hi_) {
           cached_hi_ = entering;
           hi_seq_ = now_seq - 1;
         }
+        if (last_hi_seq_ + 1 == now_seq) {
+          last_hi_seq_ = now_seq;
+          if (mark_i <= cached_hi_) return std::nullopt;
+        } else {
+          // Witness cached_hi_ is still inside [win_start, now_seq-1]:
+          // if mark_i <= cached_hi_, breakout is mathematically impossible.
+          if (mark_i <= cached_hi_) return std::nullopt;
+          const auto prior = q.span_last(bw + 1).first(bw);
+          const std::size_t start_idx =
+              (last_hi_seq_ >= win_start && last_hi_seq_ < now_seq)
+                  ? static_cast<std::size_t>(last_hi_seq_ - win_start)
+                  : 0;
+          for (std::size_t idx = start_idx; idx < bw; ++idx) {
+            if (prior[idx] >= cached_hi_) {
+              cached_hi_ = prior[idx];
+              hi_seq_ = win_start + idx;
+            }
+          }
+          last_hi_seq_ = now_seq;
+          if (mark_i <= cached_hi_) return std::nullopt;
+        }
       } else {
         const auto prior = q.span_last(bw + 1).first(bw);
-        cached_hi_ = 0;
+        Price hi = 0;
+        std::uint64_t hi_s = win_start;
         for (std::size_t idx = 0; idx < bw; ++idx) {
-          if (prior[idx] >= cached_hi_) {
-            cached_hi_ = prior[idx];
-            hi_seq_ = win_start + idx;
+          if (prior[idx] >= hi) {
+            hi = prior[idx];
+            hi_s = win_start + idx;
           }
         }
+        cached_hi_ = hi;
+        hi_seq_ = hi_s;
+        last_hi_seq_ = now_seq;
+        if (mark_i <= cached_hi_) return std::nullopt;
       }
-      last_hi_seq_ = now_seq;
-      if (mark_i <= cached_hi_) return std::nullopt;
     } else {
-      if (last_lo_seq_ + 1 == now_seq && lo_seq_ >= win_start) {
+      if (lo_seq_ >= win_start && lo_seq_ < now_seq) {
         const Price entering = q[q.size() - 2];
         if (entering <= cached_lo_) {
           cached_lo_ = entering;
           lo_seq_ = now_seq - 1;
         }
+        if (last_lo_seq_ + 1 == now_seq) {
+          last_lo_seq_ = now_seq;
+          if (mark_i >= cached_lo_) return std::nullopt;
+        } else {
+          if (mark_i >= cached_lo_) return std::nullopt;
+          const auto prior = q.span_last(bw + 1).first(bw);
+          const std::size_t start_idx =
+              (last_lo_seq_ >= win_start && last_lo_seq_ < now_seq)
+                  ? static_cast<std::size_t>(last_lo_seq_ - win_start)
+                  : 0;
+          for (std::size_t idx = start_idx; idx < bw; ++idx) {
+            if (prior[idx] <= cached_lo_) {
+              cached_lo_ = prior[idx];
+              lo_seq_ = win_start + idx;
+            }
+          }
+          last_lo_seq_ = now_seq;
+          if (mark_i >= cached_lo_) return std::nullopt;
+        }
       } else {
         const auto prior = q.span_last(bw + 1).first(bw);
-        cached_lo_ = std::numeric_limits<Price>::max();
+        Price lo = std::numeric_limits<Price>::max();
+        std::uint64_t lo_s = win_start;
         for (std::size_t idx = 0; idx < bw; ++idx) {
-          if (prior[idx] <= cached_lo_) {
-            cached_lo_ = prior[idx];
-            lo_seq_ = win_start + idx;
+          if (prior[idx] <= lo) {
+            lo = prior[idx];
+            lo_s = win_start + idx;
           }
         }
+        cached_lo_ = lo;
+        lo_seq_ = lo_s;
+        last_lo_seq_ = now_seq;
+        if (mark_i >= cached_lo_) return std::nullopt;
       }
-      last_lo_seq_ = now_seq;
-      if (mark_i >= cached_lo_) return std::nullopt;
     }
 
     const double mark = static_cast<double>(mark_i);

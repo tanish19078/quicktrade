@@ -75,7 +75,9 @@ class DonchianBreakout final : public Strategy {
 
     const std::uint64_t now_seq = q.total_pushes();
     const std::uint64_t win_start = now_seq - w;
-    if (last_seq_ + 1 == now_seq && hi_seq_ >= win_start && lo_seq_ >= win_start) {
+    const Price mark_i = st->mark;
+    if (hi_seq_ >= win_start && hi_seq_ < now_seq &&
+        lo_seq_ >= win_start && lo_seq_ < now_seq) {
       const Price entering = q[q.size() - 2];
       const std::uint64_t entering_seq = now_seq - 1;
       if (entering >= cached_hi_) {
@@ -86,28 +88,59 @@ class DonchianBreakout final : public Strategy {
         cached_lo_ = entering;
         lo_seq_ = entering_seq;
       }
+      if (last_seq_ + 1 == now_seq) {
+        last_seq_ = now_seq;
+        if (mark_i <= cached_hi_ && mark_i >= cached_lo_) return std::nullopt;
+      } else {
+        // Both witnesses are still in [win_start, now_seq-1]; mark inside [lo, hi]
+        // cannot break out even when intervening ticks were gated out.
+        if (mark_i <= cached_hi_ && mark_i >= cached_lo_) return std::nullopt;
+        const auto prior = q.span_last(w + 1).first(w);
+        const std::size_t start_idx =
+            (last_seq_ >= win_start && last_seq_ < now_seq)
+                ? static_cast<std::size_t>(last_seq_ - win_start)
+                : 0;
+        for (std::size_t idx = start_idx; idx < w; ++idx) {
+          const Price v = prior[idx];
+          const std::uint64_t seq = win_start + idx;
+          if (v >= cached_hi_) {
+            cached_hi_ = v;
+            hi_seq_ = seq;
+          }
+          if (v <= cached_lo_) {
+            cached_lo_ = v;
+            lo_seq_ = seq;
+          }
+        }
+        last_seq_ = now_seq;
+      }
     } else {
       const auto prior = q.span_last(w + 1).first(w);
-      cached_hi_ = 0;
-      cached_lo_ = std::numeric_limits<Price>::max();
+      Price hi = 0;
+      Price lo = std::numeric_limits<Price>::max();
+      std::uint64_t hi_s = win_start;
+      std::uint64_t lo_s = win_start;
       for (std::size_t idx = 0; idx < w; ++idx) {
         const Price v = prior[idx];
         const std::uint64_t seq = win_start + idx;
-        if (v >= cached_hi_) {
-          cached_hi_ = v;
-          hi_seq_ = seq;
+        if (v >= hi) {
+          hi = v;
+          hi_s = seq;
         }
-        if (v <= cached_lo_) {
-          cached_lo_ = v;
-          lo_seq_ = seq;
+        if (v <= lo) {
+          lo = v;
+          lo_s = seq;
         }
       }
+      cached_hi_ = hi;
+      cached_lo_ = lo;
+      hi_seq_ = hi_s;
+      lo_seq_ = lo_s;
+      last_seq_ = now_seq;
     }
-    last_seq_ = now_seq;
 
     const Price hi = cached_hi_;
     const Price lo = cached_lo_;
-    const Price mark_i = st->mark;
     const bool long_ok = mark_i > hi;
     const bool short_ok = mark_i < lo;
     if (!long_ok && !short_ok) return std::nullopt;

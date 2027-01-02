@@ -95,9 +95,11 @@ class Adaptive final : public Strategy {
     if (q.size() <= w) return std::nullopt;
 
     std::optional<IntentV1> out;
-    if (q.efficiency_at_least(w, params_.trend_er_bps)) {
+    const int regime =
+        q.classify_efficiency(w, params_.range_er_bps, params_.trend_er_bps);
+    if (regime > 0) {
       out = trend_->on_market(snap);
-    } else if (q.efficiency_at_most(w, params_.range_er_bps)) {
+    } else if (regime < 0) {
       out = range_->on_market(snap);
     } else {
       return std::nullopt;  // choppy transition dead zone

@@ -941,6 +941,8 @@ void SessionController::run_sim_loop_(StartSessionRequest req, std::string param
       st.push(t.mark_micro, t.at_ns);
       st.bid = t.mark_micro;
       st.ask = t.mark_micro;
+      snap.current = &st;
+      snap.current_base = t.base;
 
       const auto m = account.fast_metrics();
       snap.at_ns = t.at_ns;

@@ -29,6 +29,20 @@ class Sha256 {
   std::size_t buf_len_{0};
 };
 
+// Precomputed HMAC-SHA256 key storing ipad/opad midstates so repeated signing and
+// verification skip key hashing and thread-local lookups entirely.
+struct HmacSha256Key {
+  std::uint32_t inner_state[8]{};
+  std::uint32_t outer_state[8]{};
+  bool initialized{false};
+
+  HmacSha256Key() noexcept = default;
+  explicit HmacSha256Key(std::string_view key) noexcept { reset(key); }
+
+  void reset(std::string_view key) noexcept;
+  void sign_hex_buf(std::string_view message, char out[64]) const noexcept;
+};
+
 // Zero-heap HMAC-SHA256 writing 64 lowercase hex characters into `out`.
 void hmac_sha256_hex_buf(std::string_view key, std::string_view message,
                          char out[64]) noexcept;

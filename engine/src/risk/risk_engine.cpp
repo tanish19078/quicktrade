@@ -43,6 +43,7 @@ RiskEngine::RiskEngine(const account::Account& account,
       ulid_(ulid),
       clock_(clock),
       hmac_secret_(hmac_secret),
+      hmac_key_(hmac_secret),
       cfg_(cfg) {}
 
 void RiskEngine::record_trade_outcome(bool won, core::Nanos at_ns) noexcept {
@@ -97,7 +98,7 @@ OrderCommandV1 RiskEngine::build_signed_command_(const IntentV1& intent,
   c.issued_at_ns = now_ns;
   c.expires_at_ns =
       now_ns + static_cast<core::Nanos>(cfg_.command_ttl_ms) * 1'000'000LL;
-  schemas::sign_in_place(c, hmac_secret_);
+  schemas::sign_in_place(c, hmac_key_);
   return c;
 }
 

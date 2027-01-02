@@ -3,11 +3,26 @@
 #include <chrono>
 #include <cstring>
 #include <random>
+#include <thread>
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
 
 namespace quicktrade::core {
 
 namespace {
-constexpr char kCrockford[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+constexpr char kCrockford[32] = {
+    '0','1','2','3','4','5','6','7','8','9','A','B','C','D','E','F',
+    'G','H','J','K','M','N','P','Q','R','S','T','V','W','X','Y','Z',
+};
+constexpr std::uint64_t kMask40 = (1ULL << 40) - 1ULL;
+
+inline void cpu_pause() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+  _mm_pause();
+#endif
+}
 
 std::uint64_t now_ms() noexcept {
   using namespace std::chrono;
@@ -28,18 +43,8 @@ inline void encode_ts_prefix(std::uint64_t ts_ms, char out[10]) noexcept {
   out[9] = kCrockford[ts_ms & 0x1F];
 }
 
-inline void encode_rand_tail(const std::array<std::uint8_t, 10>& r, char out[16]) noexcept {
-  // 80 bits = two 40-bit big-endian lanes -> 8 Crockford Base32 chars each.
-  const std::uint64_t hi40 = (static_cast<std::uint64_t>(r[0]) << 32) |
-                             (static_cast<std::uint64_t>(r[1]) << 24) |
-                             (static_cast<std::uint64_t>(r[2]) << 16) |
-                             (static_cast<std::uint64_t>(r[3]) << 8) |
-                             static_cast<std::uint64_t>(r[4]);
-  const std::uint64_t lo40 = (static_cast<std::uint64_t>(r[5]) << 32) |
-                             (static_cast<std::uint64_t>(r[6]) << 24) |
-                             (static_cast<std::uint64_t>(r[7]) << 16) |
-                             (static_cast<std::uint64_t>(r[8]) << 8) |
-                             static_cast<std::uint64_t>(r[9]);
+inline void encode_rand_lanes(std::uint64_t hi40, std::uint64_t lo40,
+                              char out[16]) noexcept {
   out[0] = kCrockford[(hi40 >> 35) & 0x1F];
   out[1] = kCrockford[(hi40 >> 30) & 0x1F];
   out[2] = kCrockford[(hi40 >> 25) & 0x1F];
@@ -58,6 +63,23 @@ inline void encode_rand_tail(const std::array<std::uint8_t, 10>& r, char out[16]
   out[14] = kCrockford[(lo40 >> 5) & 0x1F];
   out[15] = kCrockford[lo40 & 0x1F];
 }
+
+struct SpinGuard {
+  std::atomic_flag& flag;
+  explicit SpinGuard(std::atomic_flag& f) noexcept : flag(f) {
+    if (flag.test_and_set(std::memory_order_acquire)) [[unlikely]] {
+      unsigned spins = 0;
+      while (flag.test_and_set(std::memory_order_acquire)) {
+        if (++spins < 64) cpu_pause();
+        else std::this_thread::yield();
+      }
+    }
+  }
+  ~SpinGuard() noexcept { flag.clear(std::memory_order_release); }
+  SpinGuard(const SpinGuard&) = delete;
+  SpinGuard& operator=(const SpinGuard&) = delete;
+};
+
 }  // namespace
 
 Ulid::Ulid() : Ulid((static_cast<std::uint64_t>(std::random_device{}()) << 32) ^
@@ -73,11 +95,11 @@ std::uint64_t Ulid::next_u64_() noexcept {
   return z ^ (z >> 31);
 }
 
-void Ulid::fill_random_(std::array<std::uint8_t, 10>& rand) noexcept {
+void Ulid::fill_random_() noexcept {
   const std::uint64_t a = next_u64_();
   const std::uint64_t b = next_u64_();
-  std::memcpy(rand.data(), &a, 8);
-  std::memcpy(rand.data() + 8, &b, 2);
+  last_hi40_ = a & kMask40;
+  last_lo40_ = ((a >> 40) | (b << 24)) & kMask40;
 }
 
 std::string Ulid::next() {
@@ -88,33 +110,63 @@ std::string Ulid::next() {
 
 void Ulid::next_batch(std::string* out, std::size_t count) {
   if (count == 0) return;
-  std::lock_guard<std::mutex> lock(mu_);
-  const std::uint64_t ts = now_ms();
+
   char ts_prefix[10];
-  encode_ts_prefix(ts, ts_prefix);
+  std::uint64_t start_hi40 = 0;
+  std::uint64_t start_lo40 = 0;
+  bool fast_seq = false;
+
+  {
+    SpinGuard lock(lock_);
+    const std::uint64_t ts = now_ms();
+    const bool fresh_ms = (ts > last_ts_ms_);
+    if (fresh_ms) [[unlikely]] {
+      last_ts_ms_ = ts;
+      encode_ts_prefix(ts, last_ts_prefix_);
+      fill_random_();
+      // Reserve [0 .. count-1] starting from the fresh random value if no 40-bit wrap.
+      if (count <= 1 || last_lo40_ <= kMask40 - (count - 1)) [[likely]] {
+        start_hi40 = last_hi40_;
+        start_lo40 = last_lo40_;
+        last_lo40_ += (count - 1);
+        std::memcpy(ts_prefix, last_ts_prefix_, 10);
+        fast_seq = true;
+      } else {
+        std::memcpy(ts_prefix, last_ts_prefix_, 10);
+      }
+    } else if (last_lo40_ <= kMask40 - count) [[likely]] {
+      start_hi40 = last_hi40_;
+      start_lo40 = last_lo40_ + 1;
+      last_lo40_ += count;
+      std::memcpy(ts_prefix, last_ts_prefix_, 10);
+      fast_seq = true;
+    } else {
+      std::memcpy(ts_prefix, last_ts_prefix_, 10);
+    }
+
+    if (!fast_seq) [[unlikely]] {
+      for (std::size_t k = 0; k < count; ++k) {
+        if (k > 0 || !fresh_ms) {
+          if (++last_lo40_ > kMask40) {
+            last_lo40_ = 0;
+            if (++last_hi40_ > kMask40) fill_random_();
+          }
+        }
+        out[k].resize(26);
+        char* dst = out[k].data();
+        std::memcpy(dst, ts_prefix, 10);
+        encode_rand_lanes(last_hi40_, last_lo40_, dst + 10);
+      }
+      return;
+    }
+  }
 
   for (std::size_t k = 0; k < count; ++k) {
-    if (ts == last_ts_ms_) {
-      int i = 9;
-      while (i >= 0 && ++last_rand_[static_cast<std::size_t>(i)] == 0) --i;
-      if (i < 0) fill_random_(last_rand_);
-    } else {
-      last_ts_ms_ = ts;
-      fill_random_(last_rand_);
-    }
     out[k].resize(26);
     char* dst = out[k].data();
     std::memcpy(dst, ts_prefix, 10);
-    encode_rand_tail(last_rand_, dst + 10);
+    encode_rand_lanes(start_hi40, start_lo40 + k, dst + 10);
   }
-}
-
-std::string Ulid::encode_(std::uint64_t ts_ms,
-                          const std::array<std::uint8_t, 10>& rand) {
-  std::string out(26, '0');
-  encode_ts_prefix(ts_ms, out.data());
-  encode_rand_tail(rand, out.data() + 10);
-  return out;
 }
 
 }  // namespace quicktrade::core

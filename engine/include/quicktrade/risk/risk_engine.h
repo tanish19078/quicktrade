@@ -7,6 +7,7 @@
 #include "quicktrade/account/challenge_rules.h"
 #include "quicktrade/app/state_machine.h"
 #include "quicktrade/core/clock.h"
+#include "quicktrade/core/sha256.h"
 #include "quicktrade/core/ulid.h"
 #include "quicktrade/risk/kill_switch.h"
 #include "quicktrade/risk/leverage_cap.h"
@@ -93,6 +94,7 @@ class RiskEngine {
   core::Ulid& ulid_;
   const core::Clock& clock_;
   std::string hmac_secret_;
+  core::HmacSha256Key hmac_key_;
   Config cfg_;
   core::Money daily_snapshot_{0};
   int consecutive_losses_{0};

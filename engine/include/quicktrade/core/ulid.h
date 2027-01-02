@@ -1,15 +1,15 @@
 #pragma once
 
-#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
 #include <string>
 
 namespace quicktrade::core {
 
-// Monotonic ULID generator. Thread-safe, lightweight SplitMix64 state,
-// with single-lock batch generation for multi-ID order brackets.
+// Monotonic ULID generator. Thread-safe via lightweight atomic spinlock (zero
+// OS mutex DLL call on uncontended hot path), SplitMix64 PRNG, cached millisecond
+// prefix, and direct 40-bit integer lanes for zero-loop increment and encoding.
 class Ulid {
  public:
   Ulid();
@@ -20,14 +20,14 @@ class Ulid {
 
  private:
   std::uint64_t next_u64_() noexcept;
-  void fill_random_(std::array<std::uint8_t, 10>& rand) noexcept;
-  static std::string encode_(std::uint64_t ts_ms,
-                             const std::array<std::uint8_t, 10>& rand);
+  void fill_random_() noexcept;
 
-  std::mutex mu_;
+  std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
   std::uint64_t rng_state_{0};
   std::uint64_t last_ts_ms_{0};
-  std::array<std::uint8_t, 10> last_rand_{};
+  std::uint64_t last_hi40_{0};
+  std::uint64_t last_lo40_{0};
+  char last_ts_prefix_[10]{};
 };
 
 }  // namespace quicktrade::core

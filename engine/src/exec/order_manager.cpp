@@ -51,7 +51,8 @@ OrderManager::OrderManager(OrderExecutor& executor,
       journal_(journal),
       sm_(sm),
       clock_(clock),
-      hmac_secret_(std::move(hmac_secret)) {}
+      hmac_secret_(std::move(hmac_secret)),
+      hmac_key_(hmac_secret_) {}
 
 void OrderManager::journal_command_(const OrderCommandV1& cmd, const char* status) {
   persist::Journal::IntentRecord rec;
@@ -83,7 +84,7 @@ ExecutionReportV1 OrderManager::execute(const OrderCommandV1& cmd) {
   r.intent_uuid = cmd.intent_uuid;
   r.at_ns = now;
 
-  if (!schemas::verify(cmd, hmac_secret_)) {
+  if (!schemas::verify(cmd, hmac_key_)) {
     r.status = ExecutionStatusV1::RejectedBadHmac;
     r.detail = "hmac mismatch";
     journal_report_(r);

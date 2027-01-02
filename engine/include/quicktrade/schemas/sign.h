@@ -3,6 +3,7 @@
 #include <string>
 #include <string_view>
 
+#include "quicktrade/core/sha256.h"
 #include "quicktrade/schemas/v1.h"
 
 namespace quicktrade::schemas {
@@ -14,11 +15,13 @@ std::string canonical_for_hmac(const v1::OrderCommandV1& c);
 
 // Compute and set cmd.hmac_hex in place with zero command copy.
 void sign_in_place(v1::OrderCommandV1& cmd, std::string_view secret);
+void sign_in_place(v1::OrderCommandV1& cmd, const core::HmacSha256Key& key);
 
 // Compute and set the HMAC on a copy of cmd.
 v1::OrderCommandV1 sign(const v1::OrderCommandV1& cmd, std::string_view secret);
 
 // Verify a command's HMAC. Returns true iff the recomputed HMAC matches.
 bool verify(const v1::OrderCommandV1& cmd, std::string_view secret);
+bool verify(const v1::OrderCommandV1& cmd, const core::HmacSha256Key& key);
 
 }  // namespace quicktrade::schemas

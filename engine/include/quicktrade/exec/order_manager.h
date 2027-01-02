@@ -7,6 +7,7 @@
 #include "quicktrade/account/account.h"
 #include "quicktrade/app/state_machine.h"
 #include "quicktrade/core/clock.h"
+#include "quicktrade/core/sha256.h"
 #include "quicktrade/exec/order_executor.h"
 #include "quicktrade/persist/journal.h"
 #include "quicktrade/schemas/v1.h"
@@ -63,6 +64,7 @@ class OrderManager {
   const app::StateMachine& sm_;
   const core::Clock& clock_;
   std::string hmac_secret_;
+  core::HmacSha256Key hmac_key_;
 };
 
 }  // namespace quicktrade::exec
